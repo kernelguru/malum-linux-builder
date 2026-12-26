@@ -263,7 +263,11 @@ def selftest(_args) -> None:
         os.chown(tree / "usr/lib/lib8.txt", 501, 20)
         (DATA / "images").mkdir()
         (DATA / "raw").mkdir()
+        large = tree / "usr/lib/large.bin"  # its resource fork is over 64 MiB, like Apple's Metal archives
+        large.write_bytes(os.urandom(90 * MIB).translate(bytes(i & 0x7F for i in range(256))))
         for name in (OS, SYSTEMOS, APPOS):
+            if name != OS:
+                large.unlink(missing_ok=True)
             raw = DATA / "raw" / (name + ".raw")
             with raw.open("wb") as f:
                 f.truncate(300 * MIB)

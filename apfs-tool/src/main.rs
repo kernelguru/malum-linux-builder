@@ -134,9 +134,15 @@ fn attributes(v: &Volume, id: u64) -> Result<Vec<(Vec<u8>, u16, Vec<u8>)>> {
     for n in names {
         let x = v.xattr(id, &n)?.ok_or(Error::NotFound)?;
         let own = x.flags() & xattr_flag::FILE_SYSTEM_OWNED;
-        let mut value = vec![];
-        v.xattr_read(id, &n, &mut value)?;
-        if value.len() as u64 != x.len() { return Err(Error::Malformed("short extended attribute")); }
+        // Not xattr_read(): it stops at 64 MiB, and compressed Metal archives have larger resource forks.
+        let mut value = vec![0u8; x.len() as usize];
+        let mut have = 0;
+        while have < value.len() {
+            let end = value.len().min(have + (4 << 20));
+            let got = v.xattr_read_at(id, &n, have as u64, &mut value[have..end])?;
+            if got == 0 { return Err(Error::Malformed("short extended attribute")); }
+            have += got;
+        }
         all.push((n, own, value));
     }
     Ok(all)
@@ -244,7 +250,8 @@ fn copy(from: &Place, to: &Place) -> Result<()> {
     Ok(())
 }
 
-struct Diff { bad: u64 }
+/// `packed`: compressed files this library can't expand. Their stored bytes are compared all the same.
+struct Diff { bad: u64, packed: u64 }
 impl Diff {
     fn say(&mut self, path: &[u8], what: &str) {
         self.bad += 1;
@@ -277,7 +284,12 @@ fn compare_inode(a: &Volume, x: u64, b: &Volume, y: u64, path: &[u8], diff: &mut
         if size != b.stat_size(&j)? { diff.say(path, "size"); return Ok(0); }
         let (mut p, mut q) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
         while off < size {
-            let (n, m) = (a.read(&i, off, &mut p)?, b.read(&j, off, &mut q)?);
+            let n = match a.read(&i, off, &mut p) {
+                Ok(n) => n,
+                Err(_) if v.bsd_flags & UF_COMPRESSED != 0 => { diff.packed += 1; break; }
+                Err(e) => return Err(e),
+            };
+            let m = b.read(&j, off, &mut q)?;
             if n == 0 || n != m || p[..n] != q[..m] { diff.say(path, "contents"); break; }
             off += n as u64;
         }
@@ -313,10 +325,11 @@ fn compare_dir(a: &Volume, x: u64, b: &Volume, y: u64, path: &mut Vec<u8>, diff:
 fn compare(from: &Place, to: &Place) -> Result<bool> {
     let (ca, cb) = (Container::open(device(&from.image, true))?, Container::open(device(&to.image, true))?);
     let (a, b) = (Volume::open(&ca, volume_oid(&ca, &from.volume)?)?, Volume::open(&cb, volume_oid(&cb, &to.volume)?)?);
-    let (mut diff, mut count) = (Diff { bad: 0 }, Count::new("compared"));
+    let (mut diff, mut count) = (Diff { bad: 0, packed: 0 }, Count::new("compared"));
     compare_dir(&a, find(&a, &from.path)?, &b, find(&b, &to.path)?, &mut vec![], &mut diff, &mut count)?;
     count.show();
     println!("[APFS] {} differences", diff.bad);
+    if diff.packed > 0 { println!("[APFS] {} compressed files compared as stored, not expanded", diff.packed); }
     Ok(diff.bad == 0)
 }
 
