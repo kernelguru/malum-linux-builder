@@ -29,6 +29,10 @@ const USAGE: &str = "usage:
   apfs-tool info   IMAGE[@PART]
   apfs-tool copy   SRC[@PART]:VOLUME[:/PATH] DST[@PART]:VOLUME[:/PATH]
   apfs-tool compare SRC[@PART]:VOLUME[:/PATH] DST[@PART]:VOLUME[:/PATH]
+  apfs-tool get    SRC[@PART]:VOLUME:/PATH HOSTPATH           a file or tree with owner and mode; exit code 4: no such path
+  apfs-tool put    HOSTDIR DST[@PART]:VOLUME[:/PATH]         lay a host tree over a volume: files are replaced, existing
+                                                             directories kept
+  apfs-tool mv     DST[@PART]:VOLUME:/PATH NEWNAME           rename within a directory
   apfs-tool seed   HOSTDIR DST[@PART]:VOLUME                test data, compressed the way Apple does it
 VOLUME is a slot number, a role (system, data, preboot, ...) or `first`.";
 
@@ -368,6 +372,109 @@ fn info(image: &str) -> Result<()> {
     Ok(())
 }
 
+fn host<T>(path: &Path, r: std::io::Result<T>) -> T { r.unwrap_or_else(|e| fail(format!("{}: {e}", path.display()))) }
+
+fn get_one(v: &Volume, id: u64, to: &Path) -> Result<()> {
+    use std::os::unix::{ffi::OsStrExt, fs as unix};
+    use std::os::unix::fs::PermissionsExt;
+    let inode = v.inode_required(id)?;
+    let val = inode.val();
+    match val.mode & S_IFMT {
+        S_IFDIR => {
+            host(to, std::fs::create_dir_all(to));
+            for (name, child) in entries(v, id)? { get_one(v, child, &to.join(std::ffi::OsStr::from_bytes(&name)))?; }
+        }
+        S_IFLNK => {
+            let target = v.readlink(id)?.ok_or(Error::Malformed("symlink without target"))?;
+            host(to, unix::symlink(std::ffi::OsStr::from_bytes(&target), to));
+        }
+        S_IFREG => {
+            let size = v.stat_size(&inode)?;
+            let mut data = vec![0u8; size as usize];
+            let mut have = 0;
+            while have < data.len() {
+                let end = data.len().min(have + (1 << 20));
+                let n = v.read(&inode, have as u64, &mut data[have..end])?;
+                if n == 0 { return Err(Error::Malformed("file ends early")); }
+                have += n;
+            }
+            host(to, std::fs::write(to, data));
+        }
+        _ => return Ok(()), // sockets and devices aren't needed on the host
+    }
+    host(to, unix::lchown(to, Some(val.owner), Some(val.group)));
+    if val.mode & S_IFMT != S_IFLNK {
+        host(to, std::fs::set_permissions(to, std::fs::Permissions::from_mode((val.mode & 0xFFF) as u32)));
+    }
+    Ok(())
+}
+
+fn get(from: &Place, to: &Path) -> Result<()> {
+    let cx = Container::open(device(&from.image, true))?;
+    let v = Volume::open(&cx, volume_oid(&cx, &from.volume)?)?;
+    let id = match find(&v, &from.path) { Err(Error::NotFound) => std::process::exit(4), r => r? };
+    if let Some(up) = to.parent() { host(up, std::fs::create_dir_all(up)); }
+    get_one(&v, id, to)
+}
+
+fn put_dir(out: &mut Out, from: &Path, dir: u64, count: &mut Count) -> Result<()> {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    let mut list: Vec<_> = host(from, std::fs::read_dir(from)).map(|e| host(from, e)).collect();
+    list.sort_by_key(|e| e.file_name());
+    for e in list {
+        let (path, name) = (e.path(), e.file_name());
+        let (name, meta) = (name.as_bytes(), host(&path, path.symlink_metadata()));
+        let file = |kind: u16| new_file(kind | (meta.mode() & 0o7777) as u16, meta.uid(), meta.gid(), 0);
+        let old = match out.with(|w, t| w.lookup(t, dir, name))? {
+            None => None,
+            Some((id, _)) => Some((id, out.with(|w, t| Ok(w.reader(t).inode_required(id)?.val().is_dir()))?)),
+        };
+        let (is_dir, mut bytes) = (meta.file_type().is_dir(), 0);
+        if let Some((_, was_dir)) = old {
+            if was_dir != is_dir { fail(format!("{}: a directory on one side only", path.display())); }
+            if !is_dir { out.with(|w, t| w.unlink(t, dir, name))?; }
+        }
+        if is_dir {
+            let id = match old { Some((id, _)) => id, None => out.with(|w, t| w.create(t, dir, name, file(S_IFDIR)))? };
+            put_dir(out, &path, id, count)?;
+        } else if meta.file_type().is_symlink() {
+            let to = host(&path, std::fs::read_link(&path));
+            out.with(|w, t| w.symlink(t, dir, name, to.as_os_str().as_bytes(), new_file(0o755, meta.uid(), meta.gid(), 0)))?;
+        } else if meta.is_file() {
+            let data = host(&path, std::fs::read(&path));
+            let id = out.with(|w, t| w.create(t, dir, name, file(S_IFREG)))?;
+            for (i, part) in data.chunks(1 << 20).enumerate() { out.with(|w, t| w.write_at(t, id, (i as u64) << 20, part))?; }
+            bytes = data.len() as u64;
+            // Writing clears set-uid bits, as it does on macOS.
+            out.with(|w, t| w.setattr(t, id, &SetAttr { mode: Some((meta.mode() & 0o7777) as u16), ..Default::default() }))?;
+        } else { fail(format!("{}: neither file, directory nor symlink", path.display())); }
+        count.add(bytes);
+        out.wrote(bytes)?;
+    }
+    Ok(())
+}
+
+fn put(from: &Path, to: &Place) -> Result<()> {
+    let (mut out, mut count) = (Out::new(to)?, Count::new("written"));
+    let dir = make_dirs(&mut out, &to.path)?;
+    put_dir(&mut out, from, dir, &mut count)?;
+    out.close()?;
+    count.show();
+    Ok(())
+}
+
+fn rename(what: &Place, new: &str) -> Result<()> {
+    let (parent, old) = what.path.rsplit_once('/').ok_or(Error::Invalid("path"))?;
+    let mut out = Out::new(what)?;
+    out.with(|w, t| {
+        let mut dir = ino::ROOT_DIR;
+        for part in parent.split('/').filter(|p| !p.is_empty()) { dir = w.lookup(t, dir, part.as_bytes())?.ok_or(Error::NotFound)?.0; }
+        if w.lookup(t, dir, new.as_bytes())?.is_some() { return Err(Error::Exists); }
+        w.rename(t, dir, old.as_bytes(), dir, new.as_bytes())
+    })?;
+    out.close()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let rest = args.get(1..).unwrap_or(&[]);
@@ -375,6 +482,9 @@ fn main() {
         (Some("format"), [image, volumes @ ..]) if !volumes.is_empty() => format(image, volumes).map(|_| true),
         (Some("info"), [image]) => info(image).map(|_| true),
         (Some("copy"), [from, to]) => copy(&place(from), &place(to)).map(|_| true),
+        (Some("get"), [from, to]) => get(&place(from), Path::new(to)).map(|_| true),
+        (Some("put"), [from, to]) => put(Path::new(from), &place(to)).map(|_| true),
+        (Some("mv"), [what, new]) => rename(&place(what), new).map(|_| true),
         (Some("compare"), [from, to]) => compare(&place(from), &place(to)),
         (Some("seed"), [host, to]) => Out::new(&place(to)).and_then(|mut o| { seed::tree(&mut o, Path::new(host))?; o.close() }).map(|_| true),
         _ => { eprintln!("{USAGE}"); std::process::exit(2) }

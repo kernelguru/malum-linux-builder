@@ -7,8 +7,11 @@ for: Apple's `aea` program and everything done with diskutil (apfs-tool). Finish
 from __future__ import annotations
 
 import argparse
+import getpass
 import hashlib
 import os
+import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -30,12 +33,14 @@ import fetch_macos27_rootfs as wkms  # noqa: E402
 import gpt  # noqa: E402
 import install_events as events  # noqa: E402
 import install_media as media  # noqa: E402
+import macos_account  # noqa: E402
 import malum_install  # noqa: E402
 
 MIB = 1 << 20
 BOOT_BYTES = 512 * MIB
 GB_NEEDED = 100
-STEPS = ("check", "download", "decrypt", "convert", "kernel", "image", "verify")
+STEPS = ("check", "download", "decrypt", "convert", "kernel", "image", "verify", "setup", "pack")
+EXTRA = ("account", "apfsck", "selftest")
 OS, SYSTEMOS, APPOS = nvme.OS_DMG, nvme.SYSTEMOS_DMG, nvme.APPOS_DMG
 TEMPLATE = "/System/Library/Templates/Data"
 
@@ -63,6 +68,8 @@ def check(args) -> None:
     for name in ("clang", "ld.lld", "llvm-objcopy", "aarch64-linux-gnu-gcc", "curl", "openssl"):
         if not shutil.which(name):
             raise Failed(f"{name} fehlt im Container")
+    if "setup" in args.steps and not record_path().is_file():
+        raise Failed("Es gibt noch kein Benutzerkonto. Zuerst: docker compose run --rm builder account")
     lib = extract_ipsw.find_liblzfse()
     if not lib:
         raise Failed("liblzfse fehlt im Container")
@@ -215,10 +222,22 @@ def copies(target: str) -> list[tuple[str, str]]:
             (f"{source(APPOS)}:first", f"{target}:preboot:/Cryptexes/App")]
 
 
+def part_image() -> Path:
+    """The image until setup has finished it. Only a finished one is called malum.img."""
+    return DATA / "out" / "malum.img.part"
+
+
+def need_part() -> Path:
+    if not part_image().is_file():
+        raise Failed("kein unfertiges Image da, zuerst den Schritt image ausführen")
+    return part_image()
+
+
 def image(args) -> None:
-    out, part = DATA / "out" / "malum.img", DATA / "out" / "malum.img.part"
-    out.parent.mkdir(exist_ok=True)
-    out.unlink(missing_ok=True)
+    part = part_image()
+    part.parent.mkdir(exist_ok=True)
+    for old in (part, DATA / "out/malum.img", DATA / "out/malum.img.gz"):
+        old.unlink(missing_ok=True)
     guids = make_table(part, args.size_gib << 30)
     tool("format", f"{part}@2", "Data:data", "Preboot:preboot", "VM:vm", "Macintosh HD:system")
     tool("format", f"{part}@3", "iSCPreboot:preboot", "xART:xart", "Hardware:hardware")
@@ -231,24 +250,191 @@ def image(args) -> None:
         nvme.fill_boot(part, DATA / "boot", guids["root"], {"format": 1, "builder": "malum-linux-builder", "guids": guids})
     else:
         say("Keine BOOT-Dateien: Der Schritt kernel ist noch nicht gelaufen")
-    part.replace(out)
-    say(f"Image: {out} ({args.size_gib} GiB, belegt {out.stat().st_blocks * 512 / 1e9:.1f} GB)")
+    say(f"Image angelegt: {args.size_gib} GiB, belegt {part.stat().st_blocks * 512 / 1e9:.1f} GB")
 
 
 def verify(_args) -> None:
-    img = f"{DATA / 'out' / 'malum.img'}@2"
-    tool("info", img)
-    tool("info", f"{DATA / 'out' / 'malum.img'}@3")
-    if sum(tool("compare", src, dst, codes=(0, 3)) for src, dst in copies(img)):
+    img = need_part()
+    tool("info", f"{img}@2")
+    tool("info", f"{img}@3")
+    if sum(tool("compare", src, dst, codes=(0, 3)) for src, dst in copies(f"{img}@2")):
         raise Failed("Die Kopie weicht vom Original ab, siehe DIFFERENT-Zeilen oben")
     say("Die Kopie stimmt mit Apples Images überein")
+
+
+# --- account and settings -----------------------------------------------------------------------------------------
+
+def record_path() -> Path:
+    return DATA / "account" / "account.plist"
+
+
+def account(args) -> None:
+    """Ask for the password on the terminal. Only its salted hash is stored."""
+    box = record_path().parent
+    box.mkdir(mode=0o700, exist_ok=True)
+    try:
+        macos_account.check_name(args.user)
+        secret = macos_account.check_password(getpass.getpass(f"Passwort für {args.user} (wird nicht angezeigt): "))
+        if getpass.getpass("Noch einmal: ") != secret:
+            raise Failed("Die beiden Passwörter sind verschieden")
+        rec = macos_account.record(args.user, secret)
+    except (ValueError, EOFError) as error:
+        raise Failed(str(error) or "keine Eingabe möglich, bitte mit docker compose run starten") from None
+    record_path().unlink(missing_ok=True)
+    macos_account.write_private(record_path(), plistlib.dumps(rec))
+    ssh_key()
+    say(f"Konto {args.user} vorgemerkt. Es kommt beim nächsten Lauf ins Image")
+
+
+def ssh_key() -> str:
+    """The public key for the account. data/account/ssh_key.pub can be the user's own; otherwise a pair is made."""
+    public, private = DATA / "account/ssh_key.pub", DATA / "account/ssh_key"
+    if not public.is_file():
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
+
+        key = Ed25519PrivateKey.generate()
+        private.unlink(missing_ok=True)
+        macos_account.write_private(private, key.private_bytes(Encoding.PEM, PrivateFormat.OpenSSH, NoEncryption()))
+        public.write_bytes(key.public_key().public_bytes(Encoding.OpenSSH, PublicFormat.OpenSSH) + b" malum\n")
+        say("SSH-Schlüssel angelegt: data/account/ssh_key")
+    return nvme.read_public_key(public)
+
+
+def metal_bundle() -> Path:
+    media.STEP = "metal"
+    return media.fetch_plugin(DATA / "metal")
+
+
+# German, for the login window (all users) and for the account
+KEYBOARD = {"InputSourceKind": "Keyboard Layout", "KeyboardLayout ID": 3, "KeyboardLayout Name": "German"}
+HITOOLBOX = {"AppleCurrentKeyboardLayoutInputSourceID": "com.apple.keylayout.German",
+             "AppleDefaultAsciiInputSource": KEYBOARD, "AppleEnabledInputSources": [KEYBOARD],
+             "AppleInputSourceHistory": [KEYBOARD], "AppleSelectedInputSources": [KEYBOARD]}
+KEYBOARD_FILE = "Library/Preferences/com.apple.HIToolbox.plist"
+
+
+def fingerprint(root: Path) -> dict:
+    """relative path -> what `put` would write, for everything but directories"""
+    found = {}
+    for p in root.rglob("*"):
+        st = p.lstat()
+        if p.is_symlink():
+            found[str(p.relative_to(root))] = (os.readlink(p), st.st_uid, st.st_gid)
+        elif p.is_file():
+            found[str(p.relative_to(root))] = (hashlib.sha256(p.read_bytes()).hexdigest(), st.st_mode, st.st_uid, st.st_gid)
+    return found
+
+
+def setup(args) -> None:
+    """What Malum's Mac build does to the mounted volumes, done to a copy of the files concerned and laid over them."""
+    img, stage = f"{need_part()}@2", DATA / "stage"
+    if not record_path().is_file():
+        raise Failed("Es gibt noch kein Benutzerkonto. Zuerst: docker compose run --rm builder account")
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,63}", args.hostname):
+        raise Failed("Der Hostname darf nur Buchstaben, Ziffern und Bindestriche enthalten")
+    if not re.fullmatch(r"[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*", args.timezone):
+        raise Failed("Die Zeitzone muss wie Europe/Berlin aussehen")
+    bundle = metal_bundle()
+    shutil.rmtree(stage, ignore_errors=True)
+    data, system, change = stage / "data", stage / "system", stage / "change"
+    for path in ("private/var/db/dslocal", "private/var/db/com.apple.xpc.launchd", "Library/User Template/Non_localized",
+                 "Library/Preferences", "private/etc/ssh"):
+        tool("get", f"{img}:data:/{path}", data / path, codes=(0, 4))
+    for path in ("System/Library/User Template/Non_localized", "System/Library/CoreServices/SystemVersion.plist",
+                 "usr/bin/true", "usr/libexec/cc_fips_test"):
+        tool("get", f"{img}:system:/{path}", system / path, codes=(0, 4))
+    if not (system / "usr/libexec/cc_fips_test").is_file() or not (system / "usr/bin/true").is_file():
+        raise Failed("cc_fips_test oder true fehlt im System")
+
+    before = fingerprint(data)
+    nvme.provision_data(data, None, None, args.hostname, args.timezone, nvme.DEFAULT_NTP_SERVER, enable_sshd=True, graphics=True)
+    try:
+        name = macos_account.install(data, system, record_path(), None, ssh_key())
+    except ValueError as error:
+        raise Failed(str(error)) from None
+    if not args.no_german_keyboard:
+        layout_file = plistlib.dumps(HITOOLBOX, fmt=plistlib.FMT_BINARY)
+        nvme.root_file(data / KEYBOARD_FILE, layout_file)
+        own = data / "Users" / name / KEYBOARD_FILE
+        own.write_bytes(layout_file)
+        os.chown(own, macos_account.UID, macos_account.GID)
+        own.chmod(0o600)
+    after = fingerprint(data)
+    for path in set(before) & set(after):
+        if before[path] == after[path]:
+            (data / path).unlink()
+    if gone := set(before) - set(after):
+        raise Failed(f"unerwartet gelöscht: {sorted(gone)[:5]}")
+
+    # corecrypto's self-test can't pass on Malum's rewritten libraries, and launchd panics on that
+    fips = change / "usr/libexec/cc_fips_test"
+    fips.parent.mkdir(parents=True)
+    shutil.copyfile(system / "usr/bin/true", fips)
+    fips.chmod(0o755)
+    shutil.copytree(bundle, change / nvme.METAL_BUNDLE_DIR / bundle.name)
+    for p in change.rglob("*"):
+        os.chown(p, 0, 0)
+    tool("mv", f"{img}:system:/usr/libexec/cc_fips_test", "cc_fips_test.orig")
+    tool("put", change, f"{img}:system")
+    tool("put", data, f"{img}:data")
+
+    for tree, volume in ((data, "data"), (change, "system")):  # read every written file back
+        for path, want in fingerprint(tree).items():
+            back = stage / "back" / volume / path
+            code = subprocess.run([APFS, "get", f"{img}:{volume}:/{path}", back]).returncode
+            if code or fingerprint(stage / "back" / volume).get(path) != want:
+                raise Failed(f"{path} steht nicht richtig im Image")
+            back.unlink()
+        say(f"{len(fingerprint(tree))} Dateien auf {volume} geschrieben und zurückgelesen")
+    shutil.rmtree(stage)
+    part_image().replace(DATA / "out/malum.img")
+    say(f"Fertig: Konto {name}, Hostname {args.hostname}, {args.timezone}, SSH mit data/account/ssh_key")
+
+
+def pack(_args) -> None:
+    """A .gz that Raspberry Pi Imager and balenaEtcher write as it is."""
+    src, out = DATA / "out/malum.img", DATA / "out/malum.img.gz"
+    if not src.is_file():
+        raise Failed("out/malum.img gibt es noch nicht")
+    part = out.with_suffix(".part")
+    with part.open("wb") as f:
+        if subprocess.run(["pigz", "-3", "-c", str(src)], stdout=f).returncode:
+            raise Failed("pigz ist fehlgeschlagen")
+    part.replace(out)
+    out.chmod(0o600)
+    src.chmod(0o600)  # both hold the account's password hash
+    say(f"{out}: {out.stat().st_size / 1e9:.1f} GB")
+
+
+def apfsck(_args) -> None:
+    """linux-apfs' checker on the finished image. Needs room for a copy of each partition's used blocks."""
+    img = DATA / "out/malum.img"
+    if not img.is_file():
+        raise Failed("out/malum.img gibt es noch nicht")
+    bad = []
+    with img.open("rb") as f:
+        parts = [p for p in gpt.partitions(f) if p["type"] != nvme.EFI_TYPE]
+    for p in parts:
+        box, size = DATA / "out" / f"check{p['index']}.part", (p["last_lba"] - p["first_lba"] + 1) * gpt.SECTOR
+        try:
+            subprocess.run(["dd", f"if={img}", f"of={box}", f"bs={MIB}", "conv=sparse", "status=none",
+                            f"skip={p['first_lba'] * gpt.SECTOR // MIB}", f"count={size // MIB}"], check=True)
+            say(f"apfsck prüft Partition {p['index']}")
+            if subprocess.run(["apfsck", "-cw", str(box)]).returncode:
+                bad.append(p["name"])
+        finally:
+            box.unlink(missing_ok=True)
+    if bad:
+        raise Failed(f"apfsck beanstandet: {', '.join(bad)}")
+    say("apfsck: keine Fehler")
 
 
 # --- self-test ----------------------------------------------------------------------------------------------------
 
 def selftest(_args) -> None:
     """The image step on made-up data instead of Apple's, checked with apfsck."""
-    global DATA
+    global DATA, metal_bundle
     DATA = DATA / "selftest"
     shutil.rmtree(DATA, ignore_errors=True)
     try:
@@ -256,6 +442,26 @@ def selftest(_args) -> None:
         (tree / TEMPLATE[1:] / "private/var/db").mkdir(parents=True)
         (tree / TEMPLATE[1:] / "private/var/db/ü.plist").write_text("template" * 50)
         (tree / "usr/lib").mkdir(parents=True)
+        # the files setup works on
+        group = tree / TEMPLATE[1:] / "private/var/db/dslocal/nodes/Default/groups"
+        group.mkdir(parents=True)
+        for name in ("admin", "staff"):
+            (group / f"{name}.plist").write_bytes(plistlib.dumps({"name": [name]}, fmt=plistlib.FMT_BINARY))
+        (group.parents[2]).chmod(0o700)
+        (tree / "System/Library/User Template/Non_localized/Desktop").mkdir(parents=True)
+        (tree / "System/Library/CoreServices").mkdir()
+        (tree / "System/Library/CoreServices/SystemVersion.plist").write_bytes(
+            plistlib.dumps({"ProductVersion": "27.2.1", "ProductBuildVersion": "26B131"}))
+        (tree / "usr/bin").mkdir()
+        (tree / "usr/libexec").mkdir()
+        (tree / "usr/bin/true").write_bytes(b"true" * 5000)
+        (tree / "usr/libexec/cc_fips_test").write_bytes(b"fips" * 5000)
+        bundle = DATA / "metal" / malum_install.metal_plugin.NAME
+        (bundle / "Contents/MacOS").mkdir(parents=True)
+        (bundle / "Contents/MacOS/MalumV3DMetal").write_bytes(os.urandom(3 * MIB))
+        metal_bundle = lambda: bundle  # noqa: E731
+        record_path().parent.mkdir()
+        macos_account.write_private(record_path(), plistlib.dumps(macos_account.record("test", "geheim")))
         for i in range(400):
             (tree / "usr/lib" / f"lib{i}.txt").write_text(f"{i} " * (i * 40))
             (tree / "usr/lib" / f"rand{i}.bin").write_bytes(os.urandom(i * 97))
@@ -276,16 +482,17 @@ def selftest(_args) -> None:
                 f.truncate(300 * MIB)
             tool("format", raw, "Macintosh HD:system")
             tool("seed", tree, f"{raw}:system")
-        image(SimpleNamespace(size_gib=6))
-        verify(None)
-        with (DATA / "out/malum.img").open("rb") as f:
-            for p in gpt.partitions(f)[1:]:
-                box = DATA / f"part{p['index']}.img"
-                size = (p["last_lba"] - p["first_lba"] + 1) * gpt.SECTOR
-                subprocess.run(["dd", f"if={DATA / 'out/malum.img'}", f"of={box}", f"bs={MIB}", "conv=sparse", "status=none",
-                                f"skip={p['first_lba'] * gpt.SECTOR // MIB}", f"count={size // MIB}"], check=True)
-                if subprocess.run(["apfsck", "-cw", str(box)]).returncode:
-                    raise Failed(f"apfsck meldet Fehler in Partition {p['index']}")
+        options = SimpleNamespace(size_gib=6, hostname="malum", timezone="Europe/Berlin", no_german_keyboard=False)
+        for step in (image, verify, setup, pack, apfsck):
+            step(options)
+        done = f"{DATA / 'out/malum.img'}@2"
+        for where, want in (("system:/usr/libexec/cc_fips_test", b"true" * 5000), ("system:/usr/libexec/cc_fips_test.orig", b"fips" * 5000)):
+            tool("get", f"{done}:{where}", DATA / "seen")
+            if (DATA / "seen").read_bytes() != want:
+                raise Failed(f"{where} hat den falschen Inhalt")
+        tool("get", f"{done}:data:/private/var/db/dslocal/nodes/Default/groups/admin.plist", DATA / "seen")
+        if plistlib.loads((DATA / "seen").read_bytes()).get("users") != ["test"]:
+            raise Failed("das Konto ist nicht in der Gruppe admin")
         say("Selbsttest bestanden")
     finally:
         shutil.rmtree(DATA, ignore_errors=True)
@@ -293,16 +500,21 @@ def selftest(_args) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("step", nargs="*", metavar="SCHRITT", help=f"all, selftest oder einzeln: {', '.join(STEPS)}")
+    ap.add_argument("step", nargs="*", metavar="SCHRITT", help=f"all (Standard) oder einzeln: {', '.join(STEPS + EXTRA)}")
     ap.add_argument("--size-gib", type=int, default=28, help="Größe des Images (Standard 28, passt auf eine 32-GB-Karte)")
     ap.add_argument("--console", choices=("rp1", "debug"), default="rp1", help="serielle Konsole: GPIO14/15 oder Debug-Buchse")
     ap.add_argument("--boot-args", default="", help="zusätzliche XNU-Boot-Argumente")
+    ap.add_argument("--user", default="marc", help="Kurzname des Kontos, für den Schritt account")
+    ap.add_argument("--hostname", default="malum")
+    ap.add_argument("--timezone", default="Europe/Berlin")
+    ap.add_argument("--no-german-keyboard", action="store_true", help="Tastaturbelegung nicht auf Deutsch stellen")
     ap.add_argument("--ignore-space", action="store_true", help="trotz zu wenig Speicherplatz starten")
     args = ap.parse_args()
     steps = args.step or ["all"]
     if steps == ["all"]:
         steps = list(STEPS)
-    unknown = set(steps) - set(STEPS) - {"selftest"}
+    args.steps = steps
+    unknown = set(steps) - set(STEPS + EXTRA)
     if unknown:
         ap.error(f"unbekannter Schritt: {', '.join(unknown)}")
     lib = extract_ipsw.find_liblzfse()

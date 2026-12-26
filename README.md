@@ -4,8 +4,8 @@ Baut unter Linux ein Image mit macOS 27.2.1 (26B131) für den Raspberry Pi 5 (8 
 Download, Kernel und Boot-Partition kommen von [ProjectMalum](https://github.com/Cam396/ProjectMalum). Dieses
 Repo ersetzt die Teile, für die Malum einen Mac braucht: Apples Programm `aea` und die APFS-Arbeit mit `diskutil`.
 
-> **Stand: Experiment.** Das Image wird gebaut und geprüft, hat aber noch kein Benutzerkonto, keinen Grafiktreiber
-> und keine Anpassungen am System. Gebootet hat davon noch kein Pi.
+> **Stand: Experiment.** Das Image enthält Benutzerkonto, Grafiktreiber und Malums Anpassungen und wird vollständig
+> geprüft. Gebootet hat davon noch kein Pi.
 
 ## Voraussetzungen
 
@@ -20,6 +20,7 @@ git clone https://github.com/kernelguru/malum-linux-builder /opt/malum-linux-bui
 cd /opt/malum-linux-builder
 docker compose pull || docker compose build
 docker compose run --rm builder selftest   # wenige Sekunden, ohne Apple-Dateien
+docker compose run --rm builder account    # Passwort festlegen (Benutzer marc, anders mit --user NAME)
 docker compose up -d                       # alles, im Hintergrund
 docker compose logs -f                     # zuschauen, Strg+C beendet nur die Anzeige
 ```
@@ -34,11 +35,26 @@ weiter, der Download setzt an der abgebrochenen Stelle fort.
 | `decrypt` | System- und Cryptex-Images entschlüsseln und prüfen |
 | `convert` | in Rohimages umwandeln |
 | `kernel` | Kernel für den Pi bauen, Boot-Dateien zusammenstellen |
-| `image` | `data/out/malum.img` erstellen |
+| `image` | Partitionen und Volumes anlegen, macOS hineinkopieren |
 | `verify` | jede kopierte Datei mit Apples Original vergleichen |
+| `setup` | Konto, Grafiktreiber, Einstellungen; ergibt `data/out/malum.img` |
+| `pack` | `data/out/malum.img.gz` für Raspberry Pi Imager oder balenaEtcher |
 
-Einzelne Schritte: `docker compose run --rm builder image verify`. Alle Optionen: `… builder --help`.
+Zusätzlich: `account` legt das Konto fest, `apfsck` prüft das fertige Image mit einem unabhängigen Programm.
+
+Einzelne Schritte: `docker compose run --rm builder image verify setup pack`. Alle Optionen: `… builder --help`.
 Jeder Lauf schreibt ein Log nach `data/logs/`.
+
+## Karte schreiben und starten
+
+1. `malum.img.gz` mit Raspberry Pi Imager („Eigenes Image“, keine Anpassungen) auf eine SD-Karte ab 32 GB schreiben.
+2. NVMe und andere Laufwerke vom Pi abziehen, LAN und Monitor anschließen.
+3. Der erste Start kann 20 Minuten dauern.
+
+SSH geht nur mit Schlüssel: `ssh -i data/account/ssh_key marc@malum.local`. Wer einen eigenen Schlüssel nutzen will,
+legt den öffentlichen Teil vor `setup` als `data/account/ssh_key.pub` ab. macOS-Updates auf dem Pi nicht installieren.
+
+**Das fertige Image enthält macOS und den Passwort-Hash des Kontos, also nicht weitergeben.**
 
 ## Wie der APFS-Teil funktioniert
 
