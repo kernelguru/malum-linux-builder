@@ -64,7 +64,7 @@ sudo bash samba/setup.sh
 
 Das Script richtet Samba mit einer einfachen Weboberfläche
 ([samba-admin-ui](https://github.com/florianibach/samba-admin-ui)) auf Port 80 ein und fragt nach einem Passwort dafür.
-Unter *Users* legst du einen Samba-Benutzer an, danach ist das Image unter `\\\\SERVER\\pi-image` lesbar. Nur im eigenen
+Unter *Users* legst du einen Samba-Benutzer an, danach ist das Image unter `\\SERVER\pi-image` lesbar. Nur im eigenen
 Netz betreiben: Die Weboberfläche läuft ohne HTTPS. Neues Passwort: `samba/setup.sh password`, anhalten:
 `samba/setup.sh stop`.
 
