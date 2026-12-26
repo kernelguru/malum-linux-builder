@@ -1,0 +1,15 @@
+name: Samba
+on:
+  push:
+    paths: ["samba/**", ".github/workflows/samba.yml"]
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Einrichten und testen
+        run: sudo bash samba/test.sh
+      - name: Logs
+        if: failure()
+        run: sudo docker logs samba-gui; sudo docker logs samba-gui-login

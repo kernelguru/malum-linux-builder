@@ -56,6 +56,18 @@ legt den öffentlichen Teil vor `setup` als `data/account/ssh_key.pub` ab. macOS
 
 **Das fertige Image enthält macOS und den Passwort-Hash des Kontos, also nicht weitergeben.**
 
+## Image per Samba holen
+
+```bash
+sudo bash samba/setup.sh
+```
+
+Das Script richtet Samba mit einer einfachen Weboberfläche
+([samba-admin-ui](https://github.com/florianibach/samba-admin-ui)) auf Port 80 ein und fragt nach einem Passwort dafür.
+Unter *Users* legst du einen Samba-Benutzer an, danach ist das Image unter `\\\\SERVER\\pi-image` lesbar. Nur im eigenen
+Netz betreiben: Die Weboberfläche läuft ohne HTTPS. Neues Passwort: `samba/setup.sh password`, anhalten:
+`samba/setup.sh stop`.
+
 ## Wie der APFS-Teil funktioniert
 
 Apples Systemvolume ist versiegelt und lässt sich unter Linux nicht ändern. Malums Kernel prüft das Siegel nicht.

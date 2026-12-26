@@ -2,6 +2,7 @@ name: Docker
 on:
   push:
     branches: [main]
+    paths-ignore: ["samba/**", "**.md", ".github/workflows/samba.yml"]
   pull_request:
 jobs:
   build:
