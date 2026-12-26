@@ -20,17 +20,14 @@ dependencies = [
 [[package]]
 name = "apfuse-compress"
 version = "0.1.0"
-source = "git+https://github.com/aurora-silicon/apfs?rev=4974f85d6d45354e1596cad9c46cc697ab90d1cf#4974f85d6d45354e1596cad9c46cc697ab90d1cf"
 
 [[package]]
 name = "apfuse-core"
 version = "0.1.0"
-source = "git+https://github.com/aurora-silicon/apfs?rev=4974f85d6d45354e1596cad9c46cc697ab90d1cf#4974f85d6d45354e1596cad9c46cc697ab90d1cf"
 
 [[package]]
 name = "apfuse-crypto"
 version = "0.1.0"
-source = "git+https://github.com/aurora-silicon/apfs?rev=4974f85d6d45354e1596cad9c46cc697ab90d1cf#4974f85d6d45354e1596cad9c46cc697ab90d1cf"
 dependencies = [
  "apfuse-core",
 ]
@@ -38,7 +35,6 @@ dependencies = [
 [[package]]
 name = "apfuse-fs"
 version = "0.1.0"
-source = "git+https://github.com/aurora-silicon/apfs?rev=4974f85d6d45354e1596cad9c46cc697ab90d1cf#4974f85d6d45354e1596cad9c46cc697ab90d1cf"
 dependencies = [
  "apfuse-compress",
  "apfuse-core",

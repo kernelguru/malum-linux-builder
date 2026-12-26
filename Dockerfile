@@ -2,7 +2,7 @@
 FROM rust:1-trixie AS tool
 WORKDIR /src
 COPY apfs-tool/ .
-RUN cargo build --release --locked
+RUN ./fetch-apfs.sh && cargo build --release --locked
 RUN git clone -q https://github.com/linux-apfs/apfsprogs /apfsprogs \
  && git -C /apfsprogs checkout -q b9c4cb404f88ffab6c4f260bbab29a8fb4784907 \
  && make -s -C /apfsprogs/apfsck

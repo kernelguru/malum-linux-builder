@@ -3,3 +3,4 @@
 data
 **/target
 **/__pycache__
+apfs-tool/apfs

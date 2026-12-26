@@ -360,9 +360,10 @@ fn info(image: &str) -> Result<()> {
     println!("[APFS] {image}: {} blocks of {} bytes", cx.block_count(), cx.block_size());
     for (slot, oid) in cx.volume_slots() {
         let s = Volume::superblock_of(&cx, oid, cx.xid())?;
-        println!("[APFS]   slot {slot}: {:?} role {:#06x} sealed {} incompat {:#x} files {} dirs {} snapshots {}",
+        println!("[APFS]   slot {slot}: {:?} role {:#06x} sealed {} incompat {:#x} files {} dirs {} snapshots {} seal {} extents {}",
                  String::from_utf8_lossy(s.name()), s.role().0, s.is_sealed(), s.incompatible_features.get(),
-                 s.num_files.get(), s.num_directories.get(), s.num_snapshots.get());
+                 s.num_files.get(), s.num_directories.get(), s.num_snapshots.get(), s.integrity_meta_oid.get() != 0,
+                 s.fext_tree_oid.get() != 0);
     }
     Ok(())
 }

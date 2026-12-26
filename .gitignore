@@ -5,3 +5,4 @@ __pycache__/
 *.ipsw
 *.dmg
 *.aea
+apfs-tool/apfs/

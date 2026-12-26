@@ -5,9 +5,13 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-apfuse-core = { git = "https://github.com/aurora-silicon/apfs", rev = "4974f85d6d45354e1596cad9c46cc697ab90d1cf" }
-apfuse-fs = { git = "https://github.com/aurora-silicon/apfs", rev = "4974f85d6d45354e1596cad9c46cc697ab90d1cf" }
+apfuse-core = { path = "apfs/crates/apfuse-core", features = ["std"] }
+apfuse-fs = { path = "apfs/crates/apfuse-fs", features = ["std"] }
 flate2 = "1"
 
 [profile.release]
 debug = 0
+
+# The library has a workspace of its own.
+[workspace]
+exclude = ["apfs"]

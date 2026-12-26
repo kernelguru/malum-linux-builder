@@ -222,8 +222,11 @@ def image(args) -> None:
     guids = make_table(part, args.size_gib << 30)
     tool("format", f"{part}@2", "Data:data", "Preboot:preboot", "VM:vm", "Macintosh HD:system")
     tool("format", f"{part}@3", "iSCPreboot:preboot", "xART:xart", "Hardware:hardware")
-    for src, dst in copies(f"{part}@2"):
-        tool("copy", src, dst)
+    failed = [src for src, dst in copies(f"{part}@2") if tool("copy", src, dst, codes=(0, 1))]  # try them all
+    if failed:
+        for src in failed:
+            tool("info", src.split(":")[0], codes=(0, 1))
+        raise Failed(f"{len(failed)} von 4 Kopien sind fehlgeschlagen: {', '.join(failed)}")
     if (DATA / "boot").is_dir():
         nvme.fill_boot(part, DATA / "boot", guids["root"], {"format": 1, "builder": "malum-linux-builder", "guids": guids})
     else:
