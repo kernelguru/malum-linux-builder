@@ -1,0 +1,13 @@
+[package]
+name = "apfs-tool"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+apfuse-core = { git = "https://github.com/aurora-silicon/apfs", rev = "4974f85d6d45354e1596cad9c46cc697ab90d1cf" }
+apfuse-fs = { git = "https://github.com/aurora-silicon/apfs", rev = "4974f85d6d45354e1596cad9c46cc697ab90d1cf" }
+flate2 = "1"
+
+[profile.release]
+debug = 0
