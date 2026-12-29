@@ -43,6 +43,7 @@ STEPS = ("check", "download", "decrypt", "convert", "kernel", "image", "verify",
 EXTRA = ("account", "apfsck", "selftest")
 OS, SYSTEMOS, APPOS = nvme.OS_DMG, nvme.SYSTEMOS_DMG, nvme.APPOS_DMG
 TEMPLATE = "/System/Library/Templates/Data"
+TARGET = "malum"  # or pectin, with pectin_target.py
 
 
 class Failed(Exception):
@@ -223,8 +224,16 @@ def copies(target: str) -> list[tuple[str, str]]:
 
 
 def part_image() -> Path:
-    """The image until setup has finished it. Only a finished one is called malum.img."""
-    return DATA / "out" / "malum.img.part"
+    """The image until setup has finished it. Only a finished one is called malum.img or pectin.img."""
+    return DATA / "out" / f"{TARGET}.img.part"
+
+
+def finished() -> Path:
+    return DATA / "out" / f"{TARGET}.img"
+
+
+def packed() -> Path:
+    return DATA / "out" / f"{TARGET}.img.gz"
 
 
 def need_part() -> Path:
@@ -236,7 +245,7 @@ def need_part() -> Path:
 def image(args) -> None:
     part = part_image()
     part.parent.mkdir(exist_ok=True)
-    for old in (part, DATA / "out/malum.img", DATA / "out/malum.img.gz"):
+    for old in (part, finished(), packed()):
         old.unlink(missing_ok=True)
     guids = make_table(part, args.size_gib << 30)
     tool("format", f"{part}@2", "Data:data", "Preboot:preboot", "VM:vm", "Macintosh HD:system")
@@ -326,15 +335,45 @@ def fingerprint(root: Path) -> dict:
     return found
 
 
+def check_names(args) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,63}", args.hostname):
+        raise Failed("Der Hostname darf nur Buchstaben, Ziffern und Bindestriche enthalten")
+    if not re.fullmatch(r"[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*", args.timezone):
+        raise Failed("Die Zeitzone muss wie Europe/Berlin aussehen")
+
+
+def drop_unchanged(data: Path, before: dict) -> None:
+    after = fingerprint(data)
+    for path in set(before) & set(after):
+        if before[path] == after[path]:
+            (data / path).unlink()
+    if gone := set(before) - set(after):
+        raise Failed(f"unerwartet gelöscht: {sorted(gone)[:5]}")
+
+
+def read_back(img: str, tree: Path, volume: str, stage: Path) -> None:
+    for path, want in fingerprint(tree).items():
+        back = stage / "back" / volume / path
+        code = subprocess.run([APFS, "get", f"{img}:{volume}:/{path}", back]).returncode
+        if code or fingerprint(stage / "back" / volume).get(path) != want:
+            raise Failed(f"{path} steht nicht richtig im Image")
+        back.unlink()
+    say(f"{len(fingerprint(tree))} Dateien auf {volume} geschrieben und zurückgelesen")
+
+
+def write_changes(img: str, data: Path, before: dict, stage: Path) -> None:
+    """Lay the changed files of a staged Data volume over the one in the image."""
+    drop_unchanged(data, before)
+    tool("put", data, f"{img}:data")
+    read_back(img, data, "data", stage)
+
+
 def setup(args) -> None:
     """What Malum's Mac build does to the mounted volumes, done to a copy of the files concerned and laid over them."""
     img, stage = f"{need_part()}@2", DATA / "stage"
     if not record_path().is_file():
         raise Failed("Es gibt noch kein Benutzerkonto. Zuerst: docker compose run --rm builder account")
-    if not re.fullmatch(r"[A-Za-z0-9-]{1,63}", args.hostname):
-        raise Failed("Der Hostname darf nur Buchstaben, Ziffern und Bindestriche enthalten")
-    if not re.fullmatch(r"[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*", args.timezone):
-        raise Failed("Die Zeitzone muss wie Europe/Berlin aussehen")
+    check_names(args)
     bundle = metal_bundle()
     shutil.rmtree(stage, ignore_errors=True)
     data, system, change = stage / "data", stage / "system", stage / "change"
@@ -360,12 +399,7 @@ def setup(args) -> None:
         own.write_bytes(layout_file)
         os.chown(own, macos_account.UID, macos_account.GID)
         own.chmod(0o600)
-    after = fingerprint(data)
-    for path in set(before) & set(after):
-        if before[path] == after[path]:
-            (data / path).unlink()
-    if gone := set(before) - set(after):
-        raise Failed(f"unerwartet gelöscht: {sorted(gone)[:5]}")
+    drop_unchanged(data, before)
 
     # corecrypto's self-test can't pass on Malum's rewritten libraries, and launchd panics on that
     fips = change / "usr/libexec/cc_fips_test"
@@ -379,24 +413,18 @@ def setup(args) -> None:
     tool("put", change, f"{img}:system")
     tool("put", data, f"{img}:data")
 
-    for tree, volume in ((data, "data"), (change, "system")):  # read every written file back
-        for path, want in fingerprint(tree).items():
-            back = stage / "back" / volume / path
-            code = subprocess.run([APFS, "get", f"{img}:{volume}:/{path}", back]).returncode
-            if code or fingerprint(stage / "back" / volume).get(path) != want:
-                raise Failed(f"{path} steht nicht richtig im Image")
-            back.unlink()
-        say(f"{len(fingerprint(tree))} Dateien auf {volume} geschrieben und zurückgelesen")
+    read_back(img, data, "data", stage)  # read every written file back
+    read_back(img, change, "system", stage)
     shutil.rmtree(stage)
-    part_image().replace(DATA / "out/malum.img")
+    part_image().replace(finished())
     say(f"Fertig: Konto {name}, Hostname {args.hostname}, {args.timezone}, SSH mit data/account/ssh_key")
 
 
 def pack(_args) -> None:
     """A .gz that Raspberry Pi Imager and balenaEtcher write as it is."""
-    src, out = DATA / "out/malum.img", DATA / "out/malum.img.gz"
+    src, out = finished(), packed()
     if not src.is_file():
-        raise Failed("out/malum.img gibt es noch nicht")
+        raise Failed(f"out/{src.name} gibt es noch nicht")
     part = out.with_suffix(".part")
     with part.open("wb") as f:
         if subprocess.run(["pigz", "-3", "-c", str(src)], stdout=f).returncode:
@@ -409,12 +437,12 @@ def pack(_args) -> None:
 
 def apfsck(_args) -> None:
     """linux-apfs' checker on the finished image. Needs room for a copy of each partition's used blocks."""
-    img = DATA / "out/malum.img"
+    img = finished()
     if not img.is_file():
-        raise Failed("out/malum.img gibt es noch nicht")
+        raise Failed(f"out/{img.name} gibt es noch nicht")
     bad = []
     with img.open("rb") as f:
-        parts = [p for p in gpt.partitions(f) if p["type"] != nvme.EFI_TYPE]
+        parts = [p for p in gpt.partitions(f) if p["type"] in (nvme.APFS_TYPE, nvme.ISC_TYPE)]
     for p in parts:
         box, size = DATA / "out" / f"check{p['index']}.part", (p["last_lba"] - p["first_lba"] + 1) * gpt.SECTOR
         try:
@@ -499,22 +527,34 @@ def selftest(_args) -> None:
 
 
 def main() -> int:
+    global TARGET
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("step", nargs="*", metavar="SCHRITT", help=f"all (Standard) oder einzeln: {', '.join(STEPS + EXTRA)}")
-    ap.add_argument("--size-gib", type=int, default=28, help="Größe des Images (Standard 28, passt auf eine 32-GB-Karte)")
+    ap.add_argument("step", nargs="*", metavar="SCHRITT", help=f"all (Standard) oder einzeln: {', '.join(STEPS + EXTRA)}; "
+                    "bei Pectin statt kernel: apple, driver, rosetta")
+    ap.add_argument("--target", choices=("malum", "pectin"), default=os.environ.get("BUILDER_TARGET", "malum"),
+                    help="welches macOS-für-den-Pi-Projekt ins Image kommt")
+    ap.add_argument("--size-gib", type=int, help="Größe des Images (Standard 28, bei Pectin 29; Intel-Apps ab 60)")
     ap.add_argument("--console", choices=("rp1", "debug"), default="rp1", help="serielle Konsole: GPIO14/15 oder Debug-Buchse")
     ap.add_argument("--boot-args", default="", help="zusätzliche XNU-Boot-Argumente")
     ap.add_argument("--user", default="marc", help="Kurzname des Kontos, für den Schritt account")
-    ap.add_argument("--hostname", default="malum")
+    ap.add_argument("--hostname", help="Standard: malum oder pectin")
     ap.add_argument("--timezone", default="Europe/Berlin")
     ap.add_argument("--no-german-keyboard", action="store_true", help="Tastaturbelegung nicht auf Deutsch stellen")
     ap.add_argument("--ignore-space", action="store_true", help="trotz zu wenig Speicherplatz starten")
+    ap.add_argument("--verbose-boot", action="store_true", help="nur Pectin: Startmeldungen statt Logo auf dem Bildschirm")
     args = ap.parse_args()
+    TARGET, module, order = args.target, globals(), STEPS
+    if TARGET == "pectin":
+        sys.modules["builder"] = sys.modules[__name__]  # pectin_target uses this module, not a second copy
+        import pectin_target
+        module, order = {**globals(), **vars(pectin_target)}, pectin_target.STEPS
+    args.size_gib = args.size_gib or (29 if TARGET == "pectin" else 28)
+    args.hostname = args.hostname or TARGET
     steps = args.step or ["all"]
     if steps == ["all"]:
-        steps = list(STEPS)
+        steps = list(order)
     args.steps = steps
-    unknown = set(steps) - set(STEPS + EXTRA)
+    unknown = set(steps) - set(order + EXTRA)
     if unknown:
         ap.error(f"unbekannter Schritt: {', '.join(unknown)}")
     lib = extract_ipsw.find_liblzfse()
@@ -524,7 +564,7 @@ def main() -> int:
         say(f"===== {n}/{len(steps)} {name} =====")
         started = time.monotonic()
         try:
-            globals()[name](args)
+            module[name](args)
         except (Failed, media.MediaError, events.InstallError) as error:
             say(f"FEHLER in {name}: {error}")
             return 1

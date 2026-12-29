@@ -1,0 +1,14 @@
+# Pectin statt Malum: docker compose -f docker-compose.pectin.yml …
+services:
+  builder:
+    image: malum-linux-builder:pectin
+    build:
+      context: .
+      target: pectin
+    container_name: pectin-builder
+    environment:
+      TZ: Europe/Berlin
+    volumes:
+      - ./data:/data
+    command: ["all"]
+    restart: "no"

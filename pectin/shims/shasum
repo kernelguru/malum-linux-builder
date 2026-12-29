@@ -1,0 +1,4 @@
+#!/bin/bash
+# shasum -a 256 / -a256
+[[ "$1" == -a ]] && shift 2 || shift
+exec sha256sum "$@"

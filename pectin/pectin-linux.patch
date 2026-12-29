@@ -1,0 +1,155 @@
+diff --git a/Makefile b/Makefile
+index 1c219a1..08e431d 100644
+--- a/Makefile
++++ b/Makefile
+@@ -30,11 +30,13 @@ graphics: mesa llvm
+ 	python3 -B graphics/metal/build.py $(if $(INTEL),--intel)
+ 
+ mesa:
++	bash third_party/mesa/build.sh host
+ 	bash third_party/mesa/build.sh
+ 	$(if $(INTEL),bash third_party/mesa/build.sh $(INTEL))
+ 
+ llvm:
+-	$(if $(INTEL),bash third_party/llvm/build.sh)
++	bash third_party/llvm/build.sh arm64
++	$(if $(INTEL),bash third_party/llvm/build.sh x86_64)
+ 
+ timebase:
+ 	bash third_party/tf-a/build.sh
+diff --git a/graphics/build.sh b/graphics/build.sh
+index 9cb512e..f52762c 100644
+--- a/graphics/build.sh
++++ b/graphics/build.sh
+@@ -15,10 +15,17 @@ source "$ROOT/flags.sh"
+ mkdir -p "$OUT/obj" "$OUT/lib" "$OUT/bin" "$OUT/generated"
+ if [[ "$ARCH" == arm64 ]]; then
+ # Mesa's NIR builders use C compound literals and C99 designators.
+-read -ra libs < "$OUT/mesa.libs"
+-"$CXX" ${CFLAGS/-std=c11/-std=c++20} -Wno-c++11-narrowing -Wno-c99-designator \
++HOST="$PROJECT/build/graphics/host"
++read -ra libs < "$HOST/mesa.libs"
++host_flags=" $CFLAGS "
++host_flags="${host_flags/ $MACHINE / }"
++host_flags="${host_flags/-mmacosx-version-min=15.0/}"
++host_flags="${host_flags/-isysroot $SDK/}"
++host_flags="${host_flags/-D_DARWIN_C_SOURCE/-D_GNU_SOURCE}"
++host_flags="${host_flags/$MESA_FLAGS/$(tr '\n' ' ' < "$HOST/mesa.flags")}"
++"${HOST_CXX:-clang++}" ${host_flags/-std=c11/-std=c++20} -Wno-c++11-narrowing -Wno-c99-designator \
+     "$ROOT/metal/shaders/compile.cpp" -o "$OUT/bin/compile-fixed" \
+-    "$OUT/lib/libpectin_mesa.a" "${libs[@]}"
++    "$HOST/lib/libpectin_mesa.a" "${libs[@]}"
+ python3 -B "$ROOT/metal/shaders/link.py" "$OUT/bin/compile-fixed" "$OUT/generated/pectin_programs.h"
+ fi
+ 
+@@ -33,8 +40,7 @@ rm -f "$OUT/lib/libmfv3d.a"
+ "$AR" rcs "$OUT/lib/libmfv3d.a" "${OBJS[@]}"
+ 
+ LLVM_CONFIG="${LLVM_CONFIG:-/opt/homebrew/opt/llvm/bin/llvm-config}"
+-  LLVM_INC="$("$LLVM_CONFIG" --includedir)"
+-  [[ "$ARCH" == arm64 ]] || LLVM_INC="$PROJECT/build/llvm/x86_64/include -I$PROJECT/build/llvm/source/llvm/include"
++  LLVM_INC="$PROJECT/build/llvm/$ARCH/include -I$PROJECT/build/llvm/source/llvm/include"
+   "$CC" $CFLAGS -I$LLVM_INC -c "$ROOT/compiler/air2nir.c" -o "$OUT/obj/air2nir.o"
+   "$CC" $CFLAGS -c "$ROOT/compiler/air_math.c" -o "$OUT/obj/air_math.o"
+   "$CC" $CFLAGS -c "$ROOT/compiler/air_bc.c" -o "$OUT/obj/air_bc.o"
+@@ -52,6 +58,4 @@ LLVM_CONFIG="${LLVM_CONFIG:-/opt/homebrew/opt/llvm/bin/llvm-config}"
+   "$AR" rcs "$OUT/lib/libair2nir.a" "$OUT/obj/air2nir.o" "$OUT/obj/air_math.o" "$OUT/obj/air_bc.o" "$OUT/obj/air2nir_passes.o" "$OUT/obj/mfcs.o" \
+     "$OUT/obj/air_stitch.o" "$OUT/obj/air_reflect.o"
+   "$CC" $CFLAGS -c "$ROOT/compiler/mfcs_zstd_stubs.c" -o "$OUT/obj/mfcs_zstd_stubs.o"
+-  if [[ "$ARCH" != arm64 ]]; then echo "$PROJECT/build/llvm/lib/libllvm.a" > "$OUT/llvm-static.libs"; exit; fi
+-  LLVM_STATIC="$("$LLVM_CONFIG" --link-static --libs core bitreader ipo instcombine scalaropts transformutils analysis target)"
+-  echo "$LLVM_STATIC" > "$OUT/llvm-static.libs"
++  echo "$PROJECT/build/llvm/lib/$ARCH/libllvm.a" > "$OUT/llvm-static.libs"
+diff --git a/third_party/llvm/build.sh b/third_party/llvm/build.sh
+index 3141214..8cd150c 100644
+--- a/third_party/llvm/build.sh
++++ b/third_party/llvm/build.sh
+@@ -1,31 +1,33 @@
+ #!/bin/bash
+-# Compile the parts of LLVM that the shader compiler needs for Intel apps. Homebrew has them for Apple silicon only.
++# Compile the parts of LLVM that the shader compiler needs for Intel apps. On Linux this is needed for both architectures.
+ set -euo pipefail
++ARCH="${1:-x86_64}"
+ PROJECT="$(cd "$(dirname "$0")/../.." && pwd)"
+ ROOT="$PROJECT/build/llvm"
+ ARCHIVE="${PECTIN_INPUTS:-$PROJECT/inputs}/llvm-project-23.1.7.src.tar.xz"
+-TOOLS=/opt/homebrew/opt/llvm/bin
++TOOLS=${PECTIN_LLVM:?}/bin
+ SOURCE="$ROOT/source"
+-BUILD="$ROOT/x86_64"
++BUILD="$ROOT/$ARCH"
+ revision=$(shasum -a 256 "$0" | cut -d' ' -f1)
+-if [[ -f "$ROOT/lib/libllvm.a" && "$(cat "$ROOT/.revision" 2>/dev/null)" == "$revision" ]]; then exit 0; fi
++if [[ -f "$ROOT/lib/$ARCH/libllvm.a" && "$(cat "$ROOT/.revision-$ARCH" 2>/dev/null)" == "$revision" ]]; then exit 0; fi
+ 
+ hash=$(shasum -a 256 "$ARCHIVE" | cut -d' ' -f1)
+ test "$hash" = dad1251bcc0b96000c6dc68097b571b7de9794cb77c30c0adbd35d297de6923c || { echo "Unexpected LLVM 23.1.7 archive" >&2; exit 1; }
+-rm -rf "$ROOT"
+-mkdir -p "$SOURCE" "$ROOT/lib"
+-tar -xf "$ARCHIVE" -C "$SOURCE" --strip-components 1 --exclude '*/test/*' --exclude '*/unittests/*' --exclude '*/docs/*' \
++rm -rf "$BUILD" "$ROOT/lib/$ARCH"
++mkdir -p "$SOURCE" "$ROOT/lib/$ARCH"
++[[ -f "$SOURCE/llvm/CMakeLists.txt" ]] || tar -xf "$ARCHIVE" --wildcards -C "$SOURCE" --strip-components 1 --exclude '*/test/*' --exclude '*/unittests/*' --exclude '*/docs/*' \
+     'llvm-project-*/llvm' 'llvm-project-*/cmake' 'llvm-project-*/third-party' 'llvm-project-*/libc'
+ 
+-cmake -G Ninja -S "$SOURCE/llvm" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=Darwin \
++cmake -G Ninja -S "$SOURCE/llvm" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=Darwin -DCMAKE_SYSTEM_VERSION=24.0 -DCMAKE_SYSTEM_PROCESSOR=$ARCH -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
++    -DCMAKE_AR="$TOOLS/llvm-ar" -DCMAKE_RANLIB="$TOOLS/llvm-ranlib" -DCMAKE_INSTALL_NAME_TOOL="$TOOLS/llvm-install-name-tool" \
+     -DCMAKE_C_COMPILER="$(xcrun -f clang)" -DCMAKE_CXX_COMPILER="$(xcrun -f clang++)" \
+     -DCMAKE_OSX_SYSROOT="$(xcrun --sdk macosx --show-sdk-path)" \
+-    -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DLLVM_HOST_TRIPLE=x86_64-apple-darwin \
++    -DCMAKE_OSX_ARCHITECTURES=$ARCH -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DLLVM_HOST_TRIPLE=$ARCH-apple-darwin24.0.0 \
+     -DLLVM_NATIVE_TOOL_DIR="$TOOLS" -DLLVM_TABLEGEN="$TOOLS/llvm-tblgen" -DLLVM_TARGETS_TO_BUILD= \
+     -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF -DLLVM_ENABLE_LIBEDIT=OFF \
+     -DLLVM_ENABLE_ASSERTIONS=OFF -DLLVM_ENABLE_BINDINGS=OFF -DLLVM_BUILD_TOOLS=OFF -DLLVM_BUILD_UTILS=OFF \
+     -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_DOCS=OFF \
+-    > "$ROOT/configure.log" || { tail -20 "$ROOT/configure.log" >&2; exit 1; }
++    > "$ROOT/configure-$ARCH.log" || { tail -20 "$ROOT/configure-$ARCH.log" >&2; exit 1; }
+ 
+ # Whole libraries that end up in the driver, and single files of the large pass libraries.
+ libraries='Analysis|AsmParser|BinaryFormat|BitReader|BitstreamReader|Core|DebugInfoDWARF|DebugInfoDWARFLowLevel|Demangle'
+@@ -36,5 +38,5 @@ cd "$BUILD"
+ ninja -t targets all | sed -n 's/^\(lib\/.*\.o\): .*/\1/p' | grep -E \
+     "/LLVM($libraries)\.dir/|^lib/($(sed -E 's#(IRReader|Linker|IPO|Scalar)/#\1/CMakeFiles/[A-Za-z]*.dir/#g' <<< "$files"))\.cpp\.o$" > objects
+ xargs ninja < objects
+-xargs "$TOOLS/llvm-ar" rcs "$ROOT/lib/libllvm.a" < objects
+-echo "$revision" > "$ROOT/.revision"
++xargs "$TOOLS/llvm-ar" rcs "$ROOT/lib/$ARCH/libllvm.a" < objects
++echo "$revision" > "$ROOT/.revision-$ARCH"
+diff --git a/third_party/mesa/build.sh b/third_party/mesa/build.sh
+index aff9758..8bb0042 100644
+--- a/third_party/mesa/build.sh
++++ b/third_party/mesa/build.sh
+@@ -41,6 +41,7 @@ export PYTHONPATH="$INPUTS/pydeps${PYTHONPATH:+:$PYTHONPATH}"
+ mkdir -p "$OUTLIB"
+ NATIVE="$OUT/macos-arm64.native"
+ machine=(--native-file "$NATIVE")
++if [[ "$ARCH" != host ]]; then
+ cat > "$NATIVE" <<EOF
+ [binaries]
+ c = '$CC'
+@@ -56,9 +57,15 @@ cpp_link_args = ['-arch', '$ARCH', '-mmacosx-version-min=15.0', '-isysroot', '$S
+ objc_args = ['-arch', '$ARCH', '-mmacosx-version-min=15.0', '-isysroot', '$SDK']
+ objc_link_args = ['-arch', '$ARCH', '-mmacosx-version-min=15.0', '-isysroot', '$SDK']
+ EOF
+-if [[ "$ARCH" != arm64 ]]; then
+-    { cat "$NATIVE"; printf '%s\n' '[host_machine]' "system = 'darwin'" "cpu_family = '$ARCH'" "cpu = '$ARCH'" "endian = 'little'"; } > "$OUT/cross"
+-    machine=(--cross-file "$OUT/cross")
++cpu="$ARCH"; [[ "$ARCH" != arm64 ]] || cpu=aarch64
++{ cat "$NATIVE"; printf '%s\n' '[host_machine]' "system = 'darwin'" "cpu_family = '$cpu'" "cpu = '$cpu'" "endian = 'little'"; } > "$OUT/cross"
++machine=(--cross-file "$OUT/cross")
++else
++# The fixed programs are compiled during the build, by a Mesa for this computer.
++CC="${HOST_CC:-clang}" CXX="${HOST_CXX:-clang++}" AR="$(xcrun -f ar)"
++unset SDKROOT
++export CC CXX CFLAGS="-I$DEPS/compat/include" CXXFLAGS="-I$DEPS/compat/include"
++machine=()
+ fi
+ 
+ if [ ! -f "$BUILD/build.ninja" ]; then
+@@ -120,4 +127,5 @@ cat > "$OUT/mesa.flags" <<EOF
+ -I$BUILD/src -I$BUILD/src/broadcom -I$BUILD/src/broadcom/cle -I$BUILD/src/compiler -I$BUILD/src/compiler/nir
+ EOF
+ echo "-lexpat -lz -lc++" > "$OUT/mesa.libs"
++[[ "$ARCH" != host ]] || echo "-lexpat -lz -lstdc++ -lm -lpthread -ldl" > "$OUT/mesa.libs"
+ echo "OK: $COMBINED ($(du -h "$COMBINED" | cut -f1))"

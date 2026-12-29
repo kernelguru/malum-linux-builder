@@ -1,0 +1,28 @@
+#!/bin/bash
+# Stands in for Apple's xcrun. Programs for the Pi go to LLVM's clang with Apple's SDK, helpers that run during the
+# build go to the same clang without it.
+set -euo pipefail
+llvm=${PECTIN_LLVM:?}; sdk=${PECTIN_SDK:?}; here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+while [[ "${1:-}" == --sdk ]]; do shift 2; done
+case "${1:-}" in
+  --show-sdk-path) echo "$sdk"; exit ;;
+  -f|--find)
+    case "$2" in
+      clang|clang++) echo "$here/mac-$2" ;;
+      ar|nm|lipo|otool|strip) echo "$llvm/bin/llvm-$2" ;;
+      *) echo "xcrun: $2 is not available on Linux" >&2; exit 1 ;;
+    esac; exit ;;
+esac
+tool=$1; shift
+case "$tool" in
+  clang|clang++)
+    if [[ "$*" == -print-resource-dir ]]; then echo "${PECTIN_XCODE_RT:?}"; exit; fi
+    for arg; do
+      case "$arg" in -arch|-target|--target=*|-isysroot|-mmacosx-version-min=*) exec "$here/mac-$tool" "$@" ;; esac
+    done
+    [[ "$tool" == clang ]] && exec "${HOST_CC:-clang}" "$@"
+    exec "${HOST_CXX:-clang++}" -idirafter "$here/host-include" -idirafter "$sdk/usr/include" "$@" ;;
+  lipo) [[ "${1:-}" == -archs ]] && { "$llvm/bin/llvm-lipo" "$2" -archs; exit; }; exec "$llvm/bin/llvm-lipo" "$@" ;;
+  ar|nm|otool|strip) exec "$llvm/bin/llvm-$tool" "$@" ;;
+  *) echo "xcrun: $tool is not available on Linux" >&2; exit 1 ;;
+esac

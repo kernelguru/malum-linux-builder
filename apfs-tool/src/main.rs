@@ -33,6 +33,8 @@ const USAGE: &str = "usage:
   apfs-tool put    HOSTDIR DST[@PART]:VOLUME[:/PATH]         lay a host tree over a volume: files are replaced, existing
                                                              directories kept
   apfs-tool mv     DST[@PART]:VOLUME:/PATH NEWNAME           rename within a directory
+  apfs-tool ls     SRC[@PART]:VOLUME:/PATH                   names in a directory; exit code 4: no such path
+  apfs-tool rm     DST[@PART]:VOLUME:/PATH                   remove one file or link
   apfs-tool seed   HOSTDIR DST[@PART]:VOLUME                test data, compressed the way Apple does it
 VOLUME is a slot number, a role (system, data, preboot, ...) or `first`.";
 
@@ -475,6 +477,28 @@ fn rename(what: &Place, new: &str) -> Result<()> {
     out.close()
 }
 
+fn list(what: &Place) -> Result<()> {
+    let cx = Container::open(device(&what.image, true))?;
+    let v = Volume::open(&cx, volume_oid(&cx, &what.volume)?)?;
+    let id = match find(&v, &what.path) { Err(Error::NotFound) => std::process::exit(4), r => r? };
+    if !v.inode_required(id)?.val().is_dir() { return Err(Error::Invalid("not a directory")); }
+    for (name, _) in entries(&v, id)? { println!("{}", String::from_utf8_lossy(&name)); }
+    Ok(())
+}
+
+fn remove(what: &Place) -> Result<()> {
+    let (parent, name) = what.path.rsplit_once('/').ok_or(Error::Invalid("path"))?;
+    let mut out = Out::new(what)?;
+    out.with(|w, t| {
+        let mut dir = ino::ROOT_DIR;
+        for part in parent.split('/').filter(|p| !p.is_empty()) { dir = w.lookup(t, dir, part.as_bytes())?.ok_or(Error::NotFound)?.0; }
+        let (id, _) = w.lookup(t, dir, name.as_bytes())?.ok_or(Error::NotFound)?;
+        if w.reader(t).inode_required(id)?.val().is_dir() { return Err(Error::Invalid("a directory")); }
+        w.unlink(t, dir, name.as_bytes())
+    })?;
+    out.close()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let rest = args.get(1..).unwrap_or(&[]);
@@ -485,6 +509,8 @@ fn main() {
         (Some("get"), [from, to]) => get(&place(from), Path::new(to)).map(|_| true),
         (Some("put"), [from, to]) => put(Path::new(from), &place(to)).map(|_| true),
         (Some("mv"), [what, new]) => rename(&place(what), new).map(|_| true),
+        (Some("ls"), [what]) => list(&place(what)).map(|_| true),
+        (Some("rm"), [what]) => remove(&place(what)).map(|_| true),
         (Some("compare"), [from, to]) => compare(&place(from), &place(to)),
         (Some("seed"), [host, to]) => Out::new(&place(to)).and_then(|mut o| { seed::tree(&mut o, Path::new(host))?; o.close() }).map(|_| true),
         _ => { eprintln!("{USAGE}"); std::process::exit(2) }

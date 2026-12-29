@@ -56,6 +56,43 @@ legt den öffentlichen Teil vor `setup` als `data/account/ssh_key.pub` ab. macOS
 
 **Das fertige Image enthält macOS und den Passwort-Hash des Kontos, also nicht weitergeben.**
 
+## Pectin statt Malum
+
+> **Stand: Experiment.** Einzelteile und Selbsttest laufen, ein kompletter Lauf mit Apples Dateien steht noch aus.
+
+Dieselben Schritte mit [Pectin](https://github.com/Cosmo/pectin). Kernel, Grafiktreiber und das angepasste Rosetta baut
+der Container selbst. Dafür braucht er das macOS-SDK aus deinem eigenen Xcode.
+
+1. **SDK holen.** Auf dem Pi unter macOS `sh sdk-export.sh` ausführen (liegt in `pectin/pi`). Die Datei
+   `~/pectin-sdk.tar.gz` nach `data/sdk/` kopieren. Sie ist Apples Software und gehört nicht auf GitHub.
+2. **Bauen.**
+
+   ```bash
+   alias pb='docker compose -f docker-compose.pectin.yml'
+   pb build
+   pb run --rm builder selftest
+   pb run --rm builder account        # nur, wenn es data/account noch nicht gibt
+   pb up -d && pb logs -f
+   ```
+
+3. `data/out/pectin.img.gz` auf eine Karte ab 32 GB schreiben (mindestens 31,14 Milliarden Byte).
+
+| Schritt | Was passiert |
+|---|---|
+| `apple` | Kernel, Gerätebaum und Trust-Caches aus dem IPSW holen |
+| `driver` | Mesa, LLVM, Grafiktreiber, Rosetta und Kernel bauen, Protokoll in `data/pectin/driver.log` |
+| `rosetta` | Material für die Übersetzung auf dem Pi zusammenstellen |
+
+**Intel-Apps** brauchen ein Laufwerk ab 64 GB und einen Schritt auf dem Pi, weil Apples Übersetzer nur unter macOS auf
+ARM läuft: `data/pectin/pi-rosetta` auf den Pi kopieren, dort `sh translate.sh` ausführen, den Ordner `translations` nach
+`data/` zurückkopieren. Danach:
+
+```bash
+pb run --rm builder rosetta image verify setup pack --size-gib 230
+```
+
+Startet der Pi nicht: `--verbose-boot` beim Schritt `image` zeigt Meldungen statt des Logos.
+
 ## Image per Samba holen
 
 ```bash

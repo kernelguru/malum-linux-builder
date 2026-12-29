@@ -1,0 +1,9 @@
+#!/bin/bash
+# The bare-metal tools Pectin calls, on Debian's aarch64-linux-gnu ones. Debian's and Ubuntu's gcc switch on things
+# a kernel can't use.
+tool=$(basename "$0"); tool=${tool#aarch64-elf-}
+if [[ "$tool" == gcc ]]; then
+  exec aarch64-linux-gnu-gcc -fno-pic -no-pie -static -mbranch-protection=none -mno-outline-atomics -fno-stack-protector \
+    -fno-stack-clash-protection -fno-asynchronous-unwind-tables -fno-unwind-tables -U_FORTIFY_SOURCE -Wl,--build-id=none "$@"
+fi
+exec "aarch64-linux-gnu-$tool" "$@"

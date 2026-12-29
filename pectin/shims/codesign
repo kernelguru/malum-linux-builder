@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""The few codesign calls Pectin makes. rcodesign signs, macho_sign.py reads and checks."""
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import macho_sign  # noqa: E402
+
+FLAGS = {"-f", "--force", "--strict", "--all-architectures", "--timestamp=none", "--digest-algorithm=sha256",
+         "--preserve-metadata=identifier", "--verify", "-d", "-vvv", "-dvvv"}
+
+
+def main() -> None:
+    args, words, arch, sign = sys.argv[1:], [], None, False
+    seen = set()
+    while args:
+        word = args.pop(0)
+        if word in ("-s", "--sign"):
+            if args.pop(0) != "-":
+                sys.exit("codesign: only ad-hoc signatures")
+            sign = True
+        elif word == "--arch":
+            arch = args.pop(0)
+        elif word in FLAGS:
+            seen.add(word)
+        elif word.startswith("-"):
+            sys.exit(f"codesign: {word} is not supported here")
+        else:
+            words.append(Path(word))
+    path, = words
+    if sign:
+        name = macho_sign.identifier(path) if "--preserve-metadata=identifier" in seen else None
+        extra = ["--binary-identifier", name] if name else []
+        subprocess.run([os.environ.get("RCODESIGN", "rcodesign"), "sign", "--digest", "sha256", *extra, str(path)],
+                       check=True, stdout=subprocess.DEVNULL)
+        macho_sign.verify(path)
+    elif "--verify" in seen:
+        macho_sign.verify(path)
+    else:
+        for name, value in macho_sign.cdhashes(path).items():
+            if arch in (None, name):
+                print(f"CDHash={value.hex()}", file=sys.stderr)
+
+
+try:
+    main()
+except (ValueError, OSError, subprocess.CalledProcessError) as error:
+    sys.exit(f"codesign: {error}")

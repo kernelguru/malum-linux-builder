@@ -1,0 +1,525 @@
+"""Pectin instead of Malum, on Linux: `builder.py --target pectin`.
+
+Pectin's own scripts build the kernel, the graphics driver and the adapted Rosetta. They call Apple's tools by name;
+pectin/shims stands in for those. The macOS SDK has to come from the user's own Xcode (pectin/pi/sdk-export.sh).
+Downloads, raw images, APFS and packing are the builder's own steps.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import plistlib
+import shutil
+import subprocess
+import sys
+import tarfile
+import zipfile
+from pathlib import Path
+from uuid import uuid4
+
+import builder as b
+import extract_ipsw
+import gpt
+import install_media as media
+import macos_account
+
+HERE = Path(__file__).resolve().parent / "pectin"
+PECTIN = Path(os.environ.get("PECTIN_DIR", "/opt/pectin"))
+LLVM = Path(os.environ.get("PECTIN_LLVM", "/opt/llvm"))
+STEPS = ("check", "download", "decrypt", "convert", "apple", "driver", "rosetta", "image", "verify", "setup", "pack")
+ROSETTA_IMAGE = "rosetta-libraries.dmg"
+ROSETTA_DIGEST = "sha256:d2d35e62654a74b0eb9eaa71fe49733ca2d70c0b239af38054772f38b8d97551"  # Pectin's restore.py
+KERNELCACHE = "b9dd1cdf46a499b43fbd2a304ee0da2a2311bfbde5f7bc7bd1cf1e3b9c4b8142"
+DEVICE_TREE = "c37e061292b2f9c21f5f30c735f0fa5702dd3dd8cd1606b3189e4dce50946903"
+CACHES = ("Ap,BaseSystemTrustCache", "StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache")
+DYLD = "System/Library/dyld"
+INTEL_BYTES = 64_000_000_000  # Pectin asks for a 64 GB drive for Intel apps
+APFS_PART, ISC_PART = 3, 4
+MIB = 1 << 20
+
+if PECTIN.is_dir():
+    sys.path[:0] = [str(PECTIN / "tools"), str(PECTIN / "tools/prepare")]
+
+
+def home() -> Path:
+    return b.DATA / "pectin"
+
+
+def output() -> Path:
+    return home() / "output"
+
+
+def environment() -> dict:
+    sdk = home() / "sdk"
+    return {**os.environ,
+            "PATH": f"{HERE / 'shims'}:{LLVM / 'bin'}:{os.environ['PATH']}",
+            "PECTIN_LLVM": str(LLVM), "PECTIN_SDK": str(sdk / "MacOSX.sdk"), "PECTIN_XCODE_RT": str(sdk / "rt"),
+            "HOST_CC": str(LLVM / "bin/clang"), "HOST_CXX": str(LLVM / "bin/clang++"),
+            "PECTIN_CLANG": str(LLVM / "bin/clang"), "PECTIN_LD64_LLD": str(LLVM / "bin/ld64.lld"),
+            "LLVM_CONFIG": str(LLVM / "bin/llvm-config"),
+            "PECTIN_INPUTS": str(home() / "inputs"), "PECTIN_OUTPUT": str(output()), "PECTIN_SETUP": "1"}
+
+
+# --- check ----------------------------------------------------------------------------------------------------------
+
+def unpack_sdk() -> None:
+    """data/sdk/pectin-sdk.tar.gz, made on the Pi by pectin/pi/sdk-export.sh"""
+    archive, target = b.DATA / "sdk/pectin-sdk.tar.gz", home() / "sdk"
+    if not archive.is_file():
+        if (target / "MacOSX.sdk/usr/lib/libSystem.tbd").is_file():
+            return
+        raise b.Failed("data/sdk/pectin-sdk.tar.gz fehlt. Auf dem Pi unter macOS erzeugen: sh sdk-export.sh "
+                       "(liegt in pectin/pi), dann hierher kopieren")
+    stamp = f"{archive.stat().st_size} {archive.stat().st_mtime_ns}"
+    if (target / "stamp").is_file() and (target / "stamp").read_text() == stamp:
+        return
+    shutil.rmtree(target, ignore_errors=True)
+    target.mkdir(parents=True)
+    with tarfile.open(archive) as f:
+        f.extractall(target, filter="tar")
+    found = [path for path in target.glob("*.sdk") if path.is_dir() and not path.is_symlink()]
+    if len(found) != 1:
+        raise b.Failed("Im SDK-Archiv fehlt der Ordner MacOSX….sdk")
+    if found[0].name != "MacOSX.sdk":
+        found[0].rename(target / "MacOSX.sdk")
+    for name in ("MacOSX.sdk/usr/include/stdio.h", "MacOSX.sdk/usr/include/c++/v1/vector", "MacOSX.sdk/usr/lib/libSystem.tbd",
+                 "MacOSX.sdk/usr/lib/libc++.tbd", "MacOSX.sdk/usr/lib/libexpat.tbd", "MacOSX.sdk/usr/lib/libz.tbd",
+                 "MacOSX.sdk/System/Library/Frameworks/IOKit.framework/Headers/IOKitLib.h",
+                 "MacOSX.sdk/System/Library/Frameworks/CoreFoundation.framework/Headers/CoreFoundation.h",
+                 "rt/lib/darwin/libclang_rt.osx.a"):
+        if not (target / name).exists():
+            raise b.Failed(f"Im SDK-Archiv fehlt {name}. Bitte mit sdk-export.sh neu erzeugen")
+    (target / "stamp").write_text(stamp)
+    b.say("macOS-SDK ausgepackt")
+
+
+def check(args) -> None:
+    for name in ("meson", "ninja", "cmake", "dtc", "bison", "flex", "make", "g++", "mformat", "mcopy", "rcodesign"):
+        if not shutil.which(name):
+            raise b.Failed(f"{name} fehlt im Container")
+    for path in (LLVM / "bin/clang", LLVM / "bin/ld64.lld", LLVM / "bin/llvm-tblgen", PECTIN / "kernel/build.py", Path("/usr/bin/codesign")):
+        if not path.exists():
+            raise b.Failed(f"{path} fehlt im Container")
+    if "setup" in args.steps and args.size_gib << 30 < 31_000_000_000:
+        raise b.Failed("Pectin braucht mindestens 31 GB, also --size-gib 29 oder mehr")
+    b.check(args)
+    if "driver" in args.steps:
+        unpack_sdk()
+
+
+# --- downloads --------------------------------------------------------------------------------------------------------
+
+def decrypt(args) -> None:
+    media.IMAGES["Cryptex1,RosettaOS"] = (ROSETTA_IMAGE, ROSETTA_DIGEST)
+    b.decrypt(args)
+
+
+def convert(args) -> None:
+    b.convert(args)
+    path, out = b.DATA / "images" / ROSETTA_IMAGE, b.DATA / "raw" / (ROSETTA_IMAGE + ".raw")
+    if b.layout(path)[0] == "udif" and not out.exists():
+        b.dmg_to_raw.convert_dmg(path, out)
+    b.tool("info", b.source(ROSETTA_IMAGE))
+
+
+def apple(_args) -> None:
+    """The parts of the IPSW the kernel is made from, checked against the manifest and Pectin's own digests."""
+    target = home() / "inputs/apple"
+    target.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(b.ipsw()) as archive:
+        manifest = media.manifest_identity(archive)
+
+        def read(key: str) -> tuple:
+            data, name = archive.read(manifest[key]["Info"]["Path"]), Path(manifest[key]["Info"]["Path"]).name
+            if hashlib.sha384(data).digest() != manifest[key]["Digest"]:
+                raise b.Failed(f"{name} aus dem IPSW ist beschädigt")
+            return name, data
+
+        for key in CACHES:
+            name, data = read(key)
+            (target / name).write_bytes(data)
+        for key, name, digest in (("KernelCache", "vma2_raw.img", KERNELCACHE), ("DeviceTree", "DeviceTree.vma2macosap.bin", DEVICE_TREE)):
+            plain = extract_ipsw.unwrap_im4p(read(key)[1])
+            if hashlib.sha256(plain).hexdigest() != digest:
+                raise b.Failed(f"{name} hat nicht die Prüfsumme, die Pectin erwartet")
+            (target / name).write_bytes(plain)
+    b.say("Kernel, Gerätebaum und Trust-Caches von Apple liegen bereit")
+
+
+# --- kernel, driver, Rosetta --------------------------------------------------------------------------------------------
+
+def driver(_args) -> None:
+    """`make runtime` of Pectin: Mesa, LLVM, the Metal plug-in, the adapted Rosetta, then the kernel that trusts them."""
+    unpack_sdk()
+    inputs = home() / "inputs"
+    if not (inputs / "apple/vma2_raw.img").is_file():
+        raise b.Failed("zuerst den Schritt apple ausführen")
+    build = PECTIN / "build"
+    (home() / "build").mkdir(parents=True, exist_ok=True)
+    if not build.is_symlink():
+        build.symlink_to(home() / "build")
+    shutil.copyfile(PECTIN / "tools/prepare/26B131.json", inputs / "reference.json")
+    env, log = environment(), home() / "driver.log"
+    fetch = "import sys; from pathlib import Path; import sources; sources.runtime(Path(sys.argv[1]), intel=True)"
+    b.say("Lade Pectins Quellen (Mesa, LLVM, Firmware, Rosetta)")
+    if subprocess.run([sys.executable, "-c", fetch, str(inputs)], env={**env, "PYTHONPATH": str(PECTIN / "tools/prepare")}, cwd=PECTIN).returncode:
+        raise b.Failed("Pectins Quellen ließen sich nicht laden oder haben eine falsche Prüfsumme")
+    shutil.rmtree(output(), ignore_errors=True)
+    output().mkdir(parents=True)
+    b.say("Baue Treiber und Kernel. Beim ersten Mal dauert LLVM am längsten. Protokoll: data/pectin/driver.log")
+    with log.open("w") as f:
+        code = subprocess.run(["make", "runtime"], cwd=PECTIN, env=env, stdout=f, stderr=subprocess.STDOUT).returncode
+    if code:
+        lines = log.read_text(errors="replace").splitlines()
+        first = next((i for i, line in enumerate(lines) if "error:" in line or "Error" in line), len(lines))
+        print("\n".join(["…", *lines[max(0, first - 5):first + 25], "… Ende des Protokolls:", *lines[-25:]]), flush=True)
+        raise b.Failed("make runtime ist fehlgeschlagen, siehe data/pectin/driver.log")
+    for line in log.read_text(errors="replace").splitlines():
+        if line.startswith(("CDHASH_", "Verified ", "26B131 compat")):
+            b.say(line)
+
+
+def translations() -> list:
+    return sorted((b.DATA / "translations").glob("aot_shared_cache.*"))
+
+
+def rosetta(_args) -> None:
+    """What the Pi needs to translate Apple's Intel libraries: that takes a program that only runs in macOS on ARM."""
+    box = home() / "pi-rosetta"
+    key = hashlib.sha256((output() / "Library/Apple/usr/lib/libRosettaAot.dylib").read_bytes()).hexdigest()
+    if translations():
+        made = b.DATA / "translations/translator.sha256"
+        if made.is_file() and made.read_text().split()[0] == key:
+            b.say(f"{len(translations())} Übersetzungen vom Pi sind da")
+            return
+        raise b.Failed("data/translations passt nicht zum aktuellen Rosetta. Ordner leeren und auf dem Pi neu übersetzen")
+    if not (box / "translator.sha256").is_file() or (box / "translator.sha256").read_text().split()[0] != key:
+        shutil.rmtree(box, ignore_errors=True)
+        (box / "usr/lib").mkdir(parents=True)
+        b.tool("get", f"{b.source(ROSETTA_IMAGE)}:first:/{DYLD}", box / "dyld")
+        for path in (box / "dyld").iterdir():
+            if not path.name.startswith("dyld_shared_cache_x86_64"):
+                path.unlink()
+        shutil.copy(output() / "Library/Apple/usr/lib/libRosettaAot.dylib", box / "usr/lib")
+        shutil.copy(PECTIN / "tools/rosetta/adapt.py", box)
+        for name in ("translate.sh", "translate.py"):
+            shutil.copy(HERE / "pi" / name, box)
+        (box / "translator.sha256").write_text(key + "\n")
+    b.say("Für Intel-Apps fehlt noch die Übersetzung vom Pi: data/pectin/pi-rosetta auf den Pi kopieren, dort "
+          "`sh translate.sh` ausführen und den Ordner translations nach data/ zurückkopieren. Ohne sie geht es ohne Intel-Apps weiter")
+
+
+# --- the disk image ------------------------------------------------------------------------------------------------------
+
+def intel(args) -> bool:
+    if args.size_gib * (1 << 30) < INTEL_BYTES:
+        b.say("Unter 64 GB lässt Pectin Intel-Apps weg, dieses Image also auch")
+        return False
+    if not translations():
+        b.say("Ohne Übersetzungen vom Pi kommen die Intel-Bibliotheken nicht ins Image")
+        return False
+    return True
+
+
+def write_boot(image: Path, part: dict, files: Path) -> None:
+    """FAT32 with a folder for the overlays, which Malum's writer can't make."""
+    start, size = part["first_lba"] * gpt.SECTOR, (part["last_lba"] + 1 - part["first_lba"]) * gpt.SECTOR
+    fat, back = home() / "boot.fat", home() / "boot.back"
+    fat.unlink(missing_ok=True)
+    shutil.rmtree(back, ignore_errors=True)
+    with fat.open("wb") as f:
+        f.truncate(size)
+    quiet = {**os.environ, "MTOOLS_SKIP_CHECK": "1"}
+    subprocess.run(["mformat", "-i", str(fat), "-F", "-v", "BOOT", "-H", str(part["first_lba"]), "::"], check=True, env=quiet)
+    subprocess.run(["mcopy", "-i", str(fat), "-s", "-Q", *map(str, sorted(files.iterdir())), "::"], check=True, env=quiet)
+    back.mkdir()
+    subprocess.run(["mcopy", "-i", str(fat), "-s", "-n", "::*", str(back)], check=True, env=quiet)
+    tree = lambda top: {str(p.relative_to(top)): p.read_bytes() for p in top.rglob("*") if p.is_file()}  # noqa: E731
+    if tree(back) != tree(files):
+        raise b.Failed("BOOT ließ sich nicht richtig schreiben")
+    subprocess.run(["dd", f"if={fat}", f"of={image}", f"bs={MIB}", f"seek={start // MIB}", "conv=notrunc,sparse", "status=none"], check=True)
+    fat.unlink()
+    shutil.rmtree(back)
+
+
+def copies(target: str, with_intel: bool) -> list:
+    return b.copies(target) + ([(f"{b.source(ROSETTA_IMAGE)}:first", f"{target}:preboot:/Cryptexes/Rosetta")] if with_intel else [])
+
+
+def image(args) -> None:
+    import layout
+
+    kernel = output() / "BOOT/kernel_2712.img"
+    if not kernel.is_file():
+        raise b.Failed("Der Kernel fehlt, zuerst den Schritt driver ausführen")
+    part, size, root, with_intel = b.part_image(), args.size_gib << 30, uuid4(), intel(args)
+    part.parent.mkdir(exist_ok=True)
+    for old in (part, b.finished(), b.packed()):
+        old.unlink(missing_ok=True)
+    primary, secondary, parts = layout.partition_map(size, root)
+    with part.open("wb") as f:
+        f.truncate(size)
+        f.write(primary)
+        f.seek(size - len(secondary))
+        f.write(secondary)
+    with part.open("rb") as f:
+        table = gpt.partitions(f)
+    if [(p["first_lba"] * 512, (p["last_lba"] + 1) * 512) for p in table] != [(p[2], p[3]) for p in parts]:
+        raise b.Failed("Die Partitionstabelle stimmt nicht")
+    target = f"{part}@{APFS_PART}"
+    b.tool("format", target, "Macintosh HD - Data:data", "Preboot:preboot", "VM:vm", "Macintosh HD:system")
+    b.tool("format", f"{part}@{ISC_PART}", "iSCPreboot:preboot", "xART:xart", "Hardware:hardware")
+    for src, dst in copies(target, with_intel):
+        b.tool("copy", src, dst)
+
+    boot = home() / "boot"
+    shutil.rmtree(boot, ignore_errors=True)
+    shutil.copytree(output() / "BOOT", boot)
+    template = (PECTIN / "config/cmdline.txt").read_text()
+    (boot / "cmdline.txt").write_text(layout.boot_command(template, root, hdmi_boot="verbose" if args.verbose_boot else "logo"))
+    (boot / ".metadata_never_index").touch()
+    write_boot(part, table[1], boot)
+    (home() / "image.json").write_text(json.dumps({"root": str(root), "intel": with_intel}))
+    b.say(f"Image angelegt: {args.size_gib} GiB, belegt {part.stat().st_blocks * 512 / 1e9:.1f} GB")
+
+
+def state() -> dict:
+    return json.loads((home() / "image.json").read_text())
+
+
+def verify(_args) -> None:
+    target = f"{b.need_part()}@{APFS_PART}"
+    b.tool("info", target)
+    b.tool("info", f"{b.need_part()}@{ISC_PART}")
+    if sum(b.tool("compare", src, dst, codes=(0, 3)) for src, dst in copies(target, state()["intel"])):
+        raise b.Failed("Die Kopie weicht vom Original ab, siehe DIFFERENT-Zeilen oben")
+    b.say("Die Kopie stimmt mit Apples Images überein")
+
+
+# --- account, driver and settings: Pectin's tools/prepare/install.sh ------------------------------------------------------
+
+def root_file(path: Path, data: bytes, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.unlink(missing_ok=True)
+    path.write_bytes(data)
+    path.chmod(mode)
+
+
+def edit(path: Path, change) -> None:
+    prefs = plistlib.loads(path.read_bytes()) if path.is_file() else {}
+    change(prefs)
+    root_file(path, plistlib.dumps(prefs, fmt=plistlib.FMT_BINARY))
+    os.chown(path, 0, 0)
+
+
+def own(top: Path) -> None:
+    """root:wheel, nobody else may write"""
+    for path in (top, *top.rglob("*")):
+        os.lchown(path, 0, 0)
+        if not path.is_symlink():
+            path.chmod(path.stat().st_mode & 0o7755 | (0o755 if path.is_dir() else 0o644))
+
+
+def add_account(data: Path, args) -> str:
+    rec = macos_account.load_record(b.record_path())
+    name, guid = rec["name"][0], rec["generateduid"][0]
+    db = data / "private/var/db/dslocal/nodes/Default"
+    if (db / "users" / f"{name}.plist").exists():
+        raise b.Failed(f"Das Konto {name} gibt es im Image schon")
+    root_file(db / "users" / f"{name}.plist", plistlib.dumps(rec, fmt=plistlib.FMT_BINARY), 0o600)
+    for group in ("admin", "staff"):
+        path = db / "groups" / f"{group}.plist"
+        mode = path.stat().st_mode & 0o7777
+        edit(path, lambda g: (g.setdefault("users", []).append(name), g.setdefault("groupmembers", []).append(guid)))
+        path.chmod(mode)
+    folder = data / "Users" / name
+    folder.parent.mkdir(exist_ok=True)
+    shutil.copytree(data / "Library/User Template/Non_localized", folder, symlinks=True)
+    ssh = folder / ".ssh"
+    ssh.mkdir(exist_ok=True)
+    (ssh / "authorized_keys").write_text(b.ssh_key() + "\n")
+    if not args.no_german_keyboard:
+        keyboard = plistlib.dumps(b.HITOOLBOX, fmt=plistlib.FMT_BINARY)
+        root_file(data / b.KEYBOARD_FILE, keyboard)
+        root_file(folder / b.KEYBOARD_FILE, keyboard, 0o600)
+    for path in (folder, *folder.rglob("*")):
+        os.lchown(path, macos_account.UID, macos_account.GID)
+    folder.chmod(0o750)
+    ssh.chmod(0o700)
+    (ssh / "authorized_keys").chmod(0o600)
+    root_file(data / "private/var/db/.AppleSetupDone", b"")
+    return name
+
+
+def fill(data: Path, args, with_intel: bool) -> str:
+    """Pectin's additions to the Data volume, in a copy of the files concerned."""
+    bundle = output() / "Library/GPUBundles/PectinMetal.bundle"
+    types = "System/Library/CoreServices/CoreTypes.bundle/Contents/Library"
+    program = f"{types}/PectinMetal.bundle/Contents/MacOS/PectinMetal"
+    new = data.with_name("new")  # all of this belongs to root
+    (new / program).parent.mkdir(parents=True)
+    shutil.copy(bundle / "Contents/MacOS/PectinMetal", new / program)
+    shutil.copytree(PECTIN / "platform/PectinTypes.bundle", new / types / "PectinTypes.bundle", ignore=shutil.ignore_patterns(".DS_Store"))
+    shutil.copytree(bundle, new / "Library/GPUBundles/PectinMetal.bundle")
+    link = new / "Library/GPUBundles/PectinMetal.bundle/Contents/MacOS/PectinMetal"
+    link.unlink()
+    link.symlink_to("/" + program)
+    if with_intel:
+        shutil.copytree(output() / "Library/Apple/usr", new / "Library/Apple/usr", symlinks=True)
+    script = "".join(f"/usr/sbin/scutil --set {key} {args.hostname}; " for key in ("ComputerName", "LocalHostName", "HostName"))
+    root_file(new / "Library/LaunchDaemons/local.pectin.names.plist", plistlib.dumps(
+        {"Label": "local.pectin.names", "RunAtLoad": True,
+         "ProgramArguments": ["/bin/sh", "-c", script + f"/usr/sbin/systemsetup -settimezone {args.timezone}"]}))
+    own(new)
+    shutil.copytree(new, data, symlinks=True, dirs_exist_ok=True)
+    for path in new.rglob("*"):
+        os.lchown(data / path.relative_to(new), 0, 0)
+    shutil.rmtree(new)
+
+    edit(data / "Library/Preferences/com.apple.loginwindow.plist", lambda p: p.update(SHOWFULLNAME=True))
+    # QuartzCore would allocate surfaces in Apple's GPU format, which the Pi's can't read.
+    edit(data / "Library/Preferences/com.apple.WindowServer.plist", lambda p: p.update(CAEnableIOSurfaceCompression=False))
+    # fairplayd exits before it answers on a Pi, and Music would wait for it.
+    edit(data / "private/var/db/com.apple.xpc.launchd/disabled.plist",
+         lambda p: p.update({"com.apple.fairplayd": True, "com.openssh.sshd": False}))
+    return add_account(data, args)
+
+
+def setup(args) -> None:
+    img, stage, with_intel = f"{b.need_part()}@{APFS_PART}", b.DATA / "stage", state()["intel"]
+    if not b.record_path().is_file():
+        raise b.Failed("Es gibt noch kein Benutzerkonto. Zuerst: … builder account")
+    b.check_names(args)
+    shutil.rmtree(stage, ignore_errors=True)
+    data = stage / "data"
+    data.mkdir(parents=True)
+    for path in ("private/var/db/dslocal", "private/var/db/com.apple.xpc.launchd", "Library/User Template/Non_localized"):
+        b.tool("get", f"{img}:data:/{path}", data / path, codes=(0, 4))
+    for name in ("com.apple.loginwindow.plist", "com.apple.WindowServer.plist", "com.apple.HIToolbox.plist"):
+        b.tool("get", f"{img}:data:/Library/Preferences/{name}", data / "Library/Preferences" / name, codes=(0, 4))
+    if not (data / "private/var/db/dslocal/nodes/Default/groups/admin.plist").is_file():
+        raise b.Failed("Im Image fehlt Apples Benutzerdatenbank")
+    before = b.fingerprint(data)
+    name = fill(data, args, with_intel)
+    b.write_changes(img, data, before, stage)
+
+    if with_intel:  # Apple's translations depend on a mode of Apple's processors, so they make way for the Pi's
+        folder = f"{img}:preboot:/Cryptexes/Rosetta/{DYLD}"
+        names = subprocess.check_output([b.APFS, "ls", folder], text=True).splitlines()
+        for entry in names:
+            if not entry.startswith("dyld_shared_cache_x86_64"):
+                b.tool("rm", f"{folder}/{entry}")
+        box = stage / "aot"
+        box.mkdir()
+        for path in translations():
+            shutil.copy(path, box)
+            (box / path.name).chmod(0o755)
+            os.chown(box / path.name, 0, 0)
+        b.tool("put", box, folder)
+        names = subprocess.check_output([b.APFS, "ls", folder], text=True).splitlines()
+        if not {"dyld_shared_cache_x86_64", "aot_shared_cache.0"} <= set(names):
+            raise b.Failed("Die Intel-Bibliotheken sind unvollständig")
+        b.say("Intel-Bibliotheken mit den Übersetzungen vom Pi eingesetzt")
+    shutil.rmtree(stage)
+    b.part_image().replace(b.finished())
+    b.say(f"Fertig: Konto {name}, Hostname {args.hostname}, {args.timezone}, SSH mit data/account/ssh_key")
+
+
+# --- self-test --------------------------------------------------------------------------------------------------------------
+
+def selftest(_args) -> None:
+    """Image, account and Rosetta steps on made-up data, once for a 32 GB card and once with Intel apps."""
+    from types import SimpleNamespace
+
+    b.DATA = b.DATA / "selftest"
+    shutil.rmtree(b.DATA, ignore_errors=True)
+    try:
+        tree = b.DATA / "tree"
+        template = tree / b.TEMPLATE[1:]
+        groups = template / "private/var/db/dslocal/nodes/Default/groups"
+        groups.mkdir(parents=True)
+        for name in ("admin", "staff"):
+            (groups / f"{name}.plist").write_bytes(plistlib.dumps({"name": [name]}, fmt=plistlib.FMT_BINARY))
+        (template / "Library/User Template/Non_localized/Desktop").mkdir(parents=True)
+        (template / "System/Library").mkdir(parents=True)
+        (template / "Users").mkdir()
+        (tree / "usr/lib").mkdir(parents=True)
+        (tree / "usr/lib/big.bin").write_bytes(os.urandom(3 * MIB))
+        cache = b.DATA / "intel" / DYLD
+        cache.mkdir(parents=True)
+        for name in ("dyld_shared_cache_x86_64", "dyld_shared_cache_x86_64.01", "aot_shared_cache.0", "aot_shared_cache.7"):
+            (cache / name).write_bytes(b"Apple " + name.encode() * 5000)
+        (b.DATA / "images").mkdir()
+        (b.DATA / "raw").mkdir()
+        for name, source in ((b.OS, tree), (b.SYSTEMOS, tree / "usr"), (b.APPOS, tree / "usr"), (ROSETTA_IMAGE, b.DATA / "intel")):
+            raw = b.DATA / "raw" / (name + ".raw")
+            with raw.open("wb") as f:
+                f.truncate(300 * MIB)
+            b.tool("format", raw, "Macintosh HD:system")
+            b.tool("seed", source, f"{raw}:system")
+
+        boot, bundle = output() / "BOOT", output() / "Library/GPUBundles/PectinMetal.bundle/Contents/MacOS"
+        (boot / "overlays").mkdir(parents=True)
+        for name in ("kernel_2712.img", "config.txt", "bcm2712-rpi-5-b.dtb", "bcm2712d0-rpi-5-b.dtb", "overlays/dwc2.dtbo"):
+            (boot / name).write_bytes(os.urandom(70000))
+        bundle.mkdir(parents=True)
+        (bundle / "PectinMetal").write_bytes(os.urandom(2 * MIB))
+        usr = output() / "Library/Apple/usr"
+        (usr / "lib").mkdir(parents=True)
+        (usr / "libexec/oah").mkdir(parents=True)
+        (usr / "lib/libRosettaAot.dylib").write_bytes(b"translator" * 999)
+        (usr / "libexec/oah/runtime").symlink_to("/usr/libexec/rosetta/runtime")
+        b.record_path().parent.mkdir()
+        macos_account.write_private(b.record_path(), plistlib.dumps(macos_account.record("test", "geheim")))
+        b.ssh_key()
+
+        for size in (29, 60):
+            options = SimpleNamespace(size_gib=size, hostname="pectin", timezone="Europe/Berlin", no_german_keyboard=False, verbose_boot=False)
+            if size == 60:
+                rosetta(options)
+                box = home() / "pi-rosetta"
+                if sorted(p.name for p in (box / "dyld").iterdir()) != ["dyld_shared_cache_x86_64", "dyld_shared_cache_x86_64.01"]:
+                    raise b.Failed("pi-rosetta ist unvollständig")
+                (b.DATA / "translations").mkdir()  # what translate.sh would bring back
+                (b.DATA / "translations/aot_shared_cache.0").write_bytes(b"AotCache" * 4000)
+                shutil.copy(box / "translator.sha256", b.DATA / "translations")
+                rosetta(options)
+            for step in (image, verify, setup, b.apfsck):
+                step(options)
+            check_image(size == 60)
+        b.say("Selbsttest für Pectin bestanden")
+    finally:
+        shutil.rmtree(b.DATA, ignore_errors=True)
+
+
+def check_image(with_intel: bool) -> None:
+    done = f"{b.finished()}@{APFS_PART}"
+
+    def seen(where: str) -> bytes | None:
+        path = b.DATA / "seen"
+        path.unlink(missing_ok=True)
+        return path.read_bytes() if b.tool("get", f"{done}:{where}", path, codes=(0, 4)) == 0 else None
+
+    with b.finished().open("rb") as f:
+        table = gpt.partitions(f)
+        f.seek(MIB)
+        store = f.read(MIB)
+    if [p["name"] for p in table] != ["Pectin Store", "BOOT", "Pectin System", "iBootSystemContainer"] or any(store):
+        raise b.Failed("Die Partitionen stimmen nicht")
+    if f"root=PARTUUID={table[2]['guid'].upper()}" not in (home() / "boot/cmdline.txt").read_text():
+        raise b.Failed("cmdline.txt zeigt auf die falsche Partition")
+    if plistlib.loads(seen("data:/private/var/db/dslocal/nodes/Default/groups/admin.plist")).get("users") != ["test"]:
+        raise b.Failed("Das Konto ist nicht in der Gruppe admin")
+    if seen("data:/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PectinMetal.bundle/Contents/MacOS/PectinMetal") \
+            != (output() / "Library/GPUBundles/PectinMetal.bundle/Contents/MacOS/PectinMetal").read_bytes():
+        raise b.Failed("Der Grafiktreiber fehlt")
+    if (seen("data:/Library/Apple/usr/lib/libRosettaAot.dylib") is not None) != with_intel:
+        raise b.Failed("Rosetta ist nicht so im Image, wie es sein soll")
+    folder = f"preboot:/Cryptexes/Rosetta/{DYLD}"
+    if with_intel:
+        names = subprocess.check_output([b.APFS, "ls", f"{done}:{folder}"], text=True).split()
+        if sorted(names) != ["aot_shared_cache.0", "dyld_shared_cache_x86_64", "dyld_shared_cache_x86_64.01"]:
+            raise b.Failed(f"Falsche Intel-Bibliotheken: {names}")
+        if not seen(folder + "/aot_shared_cache.0").startswith(b"AotCache"):
+            raise b.Failed("Apples Übersetzung ist noch im Image")

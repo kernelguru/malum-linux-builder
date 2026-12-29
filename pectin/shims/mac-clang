@@ -1,0 +1,7 @@
+#!/bin/bash
+# clang for macOS on the Pi. A later -target or -arch wins over the default here.
+name=$(basename "$0"); export SDKROOT=${PECTIN_SDK:?}; cxx=()
+# clang would take the C++ headers beside itself, which are for Linux, before the SDK's.
+[[ "$name" != mac-clang++ ]] || cxx=(-nostdinc++ -isystem "$PECTIN_SDK/usr/include/c++/v1")
+exec "${PECTIN_LLVM:?}/bin/${name#mac-}" --target=arm64-apple-macos15.0 --start-no-unused-arguments \
+  --ld-path="$PECTIN_LLVM/bin/ld64.lld" -mlinker-version=1000 "${cxx[@]}" --end-no-unused-arguments "$@"
