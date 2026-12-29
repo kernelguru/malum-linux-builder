@@ -83,15 +83,18 @@ der Container selbst. Dafür braucht er das macOS-SDK aus deinem eigenen Xcode.
 |---|---|
 | `apple` | Kernel, Gerätebaum und Trust-Caches aus dem IPSW holen |
 | `driver` | Mesa, LLVM, Grafiktreiber, Rosetta und Kernel bauen, Protokoll in `data/pectin/driver.log` |
-| `rosetta` | Material für die Übersetzung auf dem Pi zusammenstellen |
+| `rosetta` | Apples Intel-Bibliotheken für den Pi übersetzen, nur bei Images ab 64 GB, Protokoll in `data/pectin/translate.log` |
 
-**Intel-Apps** brauchen ein Laufwerk ab 64 GB und einen Schritt auf dem Pi, weil Apples Übersetzer nur unter macOS auf
-ARM läuft: `data/pectin/pi-rosetta` auf den Pi kopieren, dort `sh translate.sh` ausführen, den Ordner `translations` nach
-`data/` zurückkopieren. Danach:
+**Intel-Apps** brauchen ein Laufwerk ab 64 GB:
 
 ```bash
 pb run --rm builder rosetta image verify setup pack --size-gib 230
 ```
+
+Apples Übersetzer ist ein macOS-Programm für ARM. Der Container startet ihn mit einem kleinen Lader (`pectin/aot`) in
+QEMU, der die nötigen Systemfunktionen von macOS nachbildet. Fehlt eine, zeigt der Schritt `rosetta` ihre Namen und es
+geht ohne Intel-Apps weiter. Dann bleibt der Umweg über den Pi: `data/pectin/pi-rosetta` auf den Pi kopieren, dort
+`sh translate.sh` ausführen, den Ordner `translations` nach `data/` zurückkopieren und den Befehl oben wiederholen.
 
 Startet der Pi nicht: `--verbose-boot` beim Schritt `image` zeigt Meldungen statt des Logos.
 

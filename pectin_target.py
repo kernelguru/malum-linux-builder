@@ -18,6 +18,7 @@ import tarfile
 import zipfile
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import builder as b
@@ -36,6 +37,8 @@ KERNELCACHE = "b9dd1cdf46a499b43fbd2a304ee0da2a2311bfbde5f7bc7bd1cf1e3b9c4b8142"
 DEVICE_TREE = "c37e061292b2f9c21f5f30c735f0fa5702dd3dd8cd1606b3189e4dce50946903"
 CACHES = ("Ap,BaseSystemTrustCache", "StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache")
 DYLD = "System/Library/dyld"
+MACHORUN = os.environ.get("MACHORUN", "/usr/local/bin/machorun")  # pectin/aot, runs Apple's translator in QEMU
+AOT = "Library/Apple/usr/lib/libRosettaAot.dylib"
 INTEL_BYTES = 64_000_000_000  # Pectin asks for a 64 GB drive for Intel apps
 APFS_PART, ISC_PART = 3, 4
 MIB = 1 << 20
@@ -123,6 +126,8 @@ def check(args) -> None:
     for path in (LLVM / "bin/clang", LLVM / "bin/ld64.lld", LLVM / "bin/llvm-tblgen", PECTIN / "kernel/build.py", Path("/usr/bin/codesign")):
         if not path.exists():
             raise b.Failed(f"{path} fehlt im Container")
+    if not qemu() or not Path(MACHORUN).exists():
+        raise b.Failed("QEMU oder machorun fehlt im Container")
     if "setup" in args.steps and args.size_gib << 30 < 31_000_000_000:
         raise b.Failed("Pectin braucht mindestens 31 GB, also --size-gib 29 oder mehr")
     b.check(args)
@@ -206,16 +211,61 @@ def translations() -> list:
     return sorted((b.DATA / "translations").glob("aot_shared_cache.*"))
 
 
-def rosetta(_args) -> None:
-    """What the Pi needs to translate Apple's Intel libraries: that takes a program that only runs in macOS on ARM."""
+def qemu() -> str | None:
+    return shutil.which("qemu-aarch64") or shutil.which("qemu-aarch64-static")
+
+
+def translate(key: str) -> bool:
+    """Apple's translator, a macOS program for ARM, run in QEMU by machorun. False if it doesn't get along with that."""
+    box, target, log = home() / "translator", b.DATA / "translations", home() / "translate.log"
+    log.write_text("")
+    shutil.rmtree(box, ignore_errors=True)
+    box.mkdir()
+    b.tool("get", f"{b.source(b.OS)}:system:/usr/libexec/rosetta/oahd-helper", box / "oahd-helper")
+    shutil.copy(output() / AOT, box / "libRosettaAot.dylib")
+    run = [qemu(), "-cpu", "max", MACHORUN, "--lib", f"/{AOT}={box / 'libRosettaAot.dylib'}"]
+    found = subprocess.run([*run, "--imports", box / "oahd-helper"], text=True, errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    log.write_text(found.stdout)
+    if found.returncode:
+        wanted = [line for line in found.stdout.splitlines() if line.startswith(("MISSING", "machorun:"))]
+        print("\n".join(wanted or found.stdout.splitlines()[-20:]), flush=True)
+        b.say("Dem Mini-Lader fehlt etwas für Apples Übersetzer, siehe oben und data/pectin/translate.log")
+        return False
+
+    b.tool("get", f"{b.source(ROSETTA_IMAGE)}:first:/{DYLD}", box / "dyld")
+    libraries = sorted(p for p in (box / "dyld").glob("dyld_shared_cache_x86_64*") if p.suffix not in (".atlas", ".map"))
+    if not libraries:
+        raise b.Failed("Apples Intel-Bibliotheken fehlen")
+    made = box / "translations"
+    made.mkdir()
+    b.say(f"Übersetze {len(libraries)} Intel-Bibliotheken in QEMU. Das kann Stunden dauern, Protokoll: data/pectin/translate.log")
+    for i, library in enumerate(libraries):
+        result = made / f"aot_shared_cache.{i}"
+        with library.open("rb") as source, result.open("xb+") as out, log.open("a") as text:
+            text.write(f"--- {library.name}\n")
+            text.flush()
+            files = source.fileno(), out.fileno()
+            code = subprocess.run([*run, box / "oahd-helper", *map(str, files)], pass_fds=files, stdout=text, stderr=text).returncode
+            out.seek(0)
+            good = code == 0 and out.read(8) == b"AotCache"
+        if not good:
+            print("\n".join(log.read_text(errors="replace").splitlines()[-20:]), flush=True)
+            b.say(f"Die Übersetzung von {library.name} ist gescheitert (Code {code}), siehe data/pectin/translate.log")
+            return False
+        apple = box / "dyld" / result.name
+        b.say(f"{i + 1} von {len(libraries)}: {library.name}, {result.stat().st_size / 1e6:.0f} MB"
+              + (f", bei Apple {apple.stat().st_size / 1e6:.0f} MB" if apple.is_file() else ""))
+    (made / "translator.sha256").write_text(key + "\n")
+    if target.is_dir() and not any(target.iterdir()):
+        target.rmdir()
+    made.rename(target)
+    shutil.rmtree(box)
+    return True
+
+
+def for_the_pi(key: str) -> None:
+    """The other way: everything the Pi needs to translate the libraries in macOS."""
     box = home() / "pi-rosetta"
-    key = hashlib.sha256((output() / "Library/Apple/usr/lib/libRosettaAot.dylib").read_bytes()).hexdigest()
-    if translations():
-        made = b.DATA / "translations/translator.sha256"
-        if made.is_file() and made.read_text().split()[0] == key:
-            b.say(f"{len(translations())} Übersetzungen vom Pi sind da")
-            return
-        raise b.Failed("data/translations passt nicht zum aktuellen Rosetta. Ordner leeren und auf dem Pi neu übersetzen")
     if not (box / "translator.sha256").is_file() or (box / "translator.sha256").read_text().split()[0] != key:
         shutil.rmtree(box, ignore_errors=True)
         (box / "usr/lib").mkdir(parents=True)
@@ -223,13 +273,28 @@ def rosetta(_args) -> None:
         for path in (box / "dyld").iterdir():
             if not path.name.startswith("dyld_shared_cache_x86_64"):
                 path.unlink()
-        shutil.copy(output() / "Library/Apple/usr/lib/libRosettaAot.dylib", box / "usr/lib")
+        shutil.copy(output() / AOT, box / "usr/lib")
         shutil.copy(PECTIN / "tools/rosetta/adapt.py", box)
         for name in ("translate.sh", "translate.py"):
             shutil.copy(HERE / "pi" / name, box)
         (box / "translator.sha256").write_text(key + "\n")
-    b.say("Für Intel-Apps fehlt noch die Übersetzung vom Pi: data/pectin/pi-rosetta auf den Pi kopieren, dort "
-          "`sh translate.sh` ausführen und den Ordner translations nach data/ zurückkopieren. Ohne sie geht es ohne Intel-Apps weiter")
+    b.say("Ersatzweg für Intel-Apps: data/pectin/pi-rosetta auf den Pi kopieren, dort `sh translate.sh` ausführen und "
+          "den Ordner translations nach data/ zurückkopieren. Bis dahin geht es ohne Intel-Apps weiter")
+
+
+def rosetta(args) -> None:
+    """Translate Apple's Intel libraries with the adapted Rosetta, whose code runs on the Pi's processor."""
+    if args.size_gib << 30 < INTEL_BYTES:
+        b.say("Unter 64 GB lässt Pectin Intel-Apps weg, also gibt es nichts zu übersetzen")
+        return
+    key = hashlib.sha256((output() / AOT).read_bytes()).hexdigest()
+    if translations():
+        made = b.DATA / "translations/translator.sha256"
+        if not made.is_file() or made.read_text().split()[0] != key:
+            raise b.Failed("data/translations passt nicht zum aktuellen Rosetta. Ordner löschen und neu übersetzen")
+        b.say(f"{len(translations())} Übersetzungen sind schon da")
+    elif not translate(key):
+        for_the_pi(key)
 
 
 # --- the disk image ------------------------------------------------------------------------------------------------------
@@ -239,7 +304,7 @@ def intel(args) -> bool:
         b.say("Unter 64 GB lässt Pectin Intel-Apps weg, dieses Image also auch")
         return False
     if not translations():
-        b.say("Ohne Übersetzungen vom Pi kommen die Intel-Bibliotheken nicht ins Image")
+        b.say("Ohne Übersetzungen kommen die Intel-Bibliotheken nicht ins Image")
         return False
     return True
 
@@ -426,7 +491,7 @@ def setup(args) -> None:
     name = fill(data, args, with_intel)
     b.write_changes(img, data, before, stage)
 
-    if with_intel:  # Apple's translations depend on a mode of Apple's processors, so they make way for the Pi's
+    if with_intel:  # Apple's translations depend on a mode of Apple's processors, so they make way for ours
         folder = f"{img}:preboot:/Cryptexes/Rosetta/{DYLD}"
         names = subprocess.check_output([b.APFS, "ls", folder], text=True).splitlines()
         for entry in names:
@@ -442,7 +507,7 @@ def setup(args) -> None:
         names = subprocess.check_output([b.APFS, "ls", folder], text=True).splitlines()
         if not {"dyld_shared_cache_x86_64", "aot_shared_cache.0"} <= set(names):
             raise b.Failed("Die Intel-Bibliotheken sind unvollständig")
-        b.say("Intel-Bibliotheken mit den Übersetzungen vom Pi eingesetzt")
+        b.say("Intel-Bibliotheken mit den Übersetzungen eingesetzt")
     shutil.rmtree(stage)
     b.part_image().replace(b.finished())
     b.say(f"Fertig: Konto {name}, Hostname {args.hostname}, {args.timezone}, SSH mit data/account/ssh_key")
@@ -452,8 +517,6 @@ def setup(args) -> None:
 
 def selftest(_args) -> None:
     """Image, account and Rosetta steps on made-up data, once for a 32 GB card and once with Intel apps."""
-    from types import SimpleNamespace
-
     b.DATA = b.DATA / "selftest"
     shutil.rmtree(b.DATA, ignore_errors=True)
     try:
@@ -468,6 +531,9 @@ def selftest(_args) -> None:
         (template / "Users").mkdir()
         (tree / "usr/lib").mkdir(parents=True)
         (tree / "usr/lib/big.bin").write_bytes(os.urandom(3 * MIB))
+        (output() / AOT).parent.mkdir(parents=True)
+        (tree / "usr/libexec/rosetta").mkdir(parents=True)
+        build_translator(tree / "usr/libexec/rosetta/oahd-helper", output() / AOT)
         cache = b.DATA / "intel" / DYLD
         cache.mkdir(parents=True)
         for name in ("dyld_shared_cache_x86_64", "dyld_shared_cache_x86_64.01", "aot_shared_cache.0", "aot_shared_cache.7"):
@@ -488,9 +554,7 @@ def selftest(_args) -> None:
         bundle.mkdir(parents=True)
         (bundle / "PectinMetal").write_bytes(os.urandom(2 * MIB))
         usr = output() / "Library/Apple/usr"
-        (usr / "lib").mkdir(parents=True)
         (usr / "libexec/oah").mkdir(parents=True)
-        (usr / "lib/libRosettaAot.dylib").write_bytes(b"translator" * 999)
         (usr / "libexec/oah/runtime").symlink_to("/usr/libexec/rosetta/runtime")
         b.record_path().parent.mkdir()
         macos_account.write_private(b.record_path(), plistlib.dumps(macos_account.record("test", "geheim")))
@@ -498,21 +562,40 @@ def selftest(_args) -> None:
 
         for size in (29, 60):
             options = SimpleNamespace(size_gib=size, hostname="pectin", timezone="Europe/Berlin", no_german_keyboard=False, verbose_boot=False)
+            rosetta(options)
             if size == 60:
-                rosetta(options)
-                box = home() / "pi-rosetta"
-                if sorted(p.name for p in (box / "dyld").iterdir()) != ["dyld_shared_cache_x86_64", "dyld_shared_cache_x86_64.01"]:
-                    raise b.Failed("pi-rosetta ist unvollständig")
-                (b.DATA / "translations").mkdir()  # what translate.sh would bring back
-                (b.DATA / "translations/aot_shared_cache.0").write_bytes(b"AotCache" * 4000)
-                shutil.copy(box / "translator.sha256", b.DATA / "translations")
-                rosetta(options)
+                check_translations()
             for step in (image, verify, setup, b.apfsck):
                 step(options)
             check_image(size == 60)
         b.say("Selbsttest für Pectin bestanden")
     finally:
         shutil.rmtree(b.DATA, ignore_errors=True)
+
+
+def build_translator(helper: Path, library: Path) -> None:
+    """Two small macOS programs for ARM in place of Apple's."""
+    for target, extra, link in ((library, ["-DLIBRARY"], ["-dylib", "-install_name", f"/{AOT}"]), (helper, [], [library])):
+        made = b.DATA / "selftest.o"
+        subprocess.run([LLVM / "bin/clang", "-target", "arm64-apple-macos15", "-O1", "-ffreestanding", "-fno-stack-protector", *extra, "-c",
+                        HERE / "aot/selftest.c", "-o", made], check=True)
+        subprocess.run([LLVM / "bin/ld64.lld", "-arch", "arm64", "-platform_version", "macos", "15.0", "15.0", "-fixup_chains",
+                        "-undefined", "dynamic_lookup", *link, made, "-o", target], check=True)
+        made.unlink()
+
+
+def check_translations() -> None:
+    names = ["dyld_shared_cache_x86_64", "dyld_shared_cache_x86_64.01"]
+    if len(translations()) != 2:
+        raise b.Failed("Die Übersetzung in QEMU ging nicht")
+    for path, name in zip(translations(), names):
+        if path.read_bytes() != b"AotCache" + bytes(v ^ 0x5A for v in b"Apple " + name.encode() * 5000):
+            raise b.Failed(f"{path.name} ist falsch übersetzt")
+    key = (b.DATA / "translations/translator.sha256").read_text().strip()
+    rosetta(SimpleNamespace(size_gib=60))  # finds them
+    for_the_pi(key)
+    if sorted(p.name for p in (home() / "pi-rosetta/dyld").iterdir()) != names:
+        raise b.Failed("pi-rosetta ist unvollständig")
 
 
 def check_image(with_intel: bool) -> None:
@@ -541,7 +624,7 @@ def check_image(with_intel: bool) -> None:
     folder = f"preboot:/Cryptexes/Rosetta/{DYLD}"
     if with_intel:
         names = subprocess.check_output([b.APFS, "ls", f"{done}:{folder}"], text=True).split()
-        if sorted(names) != ["aot_shared_cache.0", "dyld_shared_cache_x86_64", "dyld_shared_cache_x86_64.01"]:
+        if sorted(names) != ["aot_shared_cache.0", "aot_shared_cache.1", "dyld_shared_cache_x86_64", "dyld_shared_cache_x86_64.01"]:
             raise b.Failed(f"Falsche Intel-Bibliotheken: {names}")
         if not seen(folder + "/aot_shared_cache.0").startswith(b"AotCache"):
             raise b.Failed("Apples Übersetzung ist noch im Image")

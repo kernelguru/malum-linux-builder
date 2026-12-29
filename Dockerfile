@@ -41,7 +41,7 @@ RUN curl -fsSL -o /rcs.tgz "https://github.com/indygreg/apple-platform-rs/releas
 FROM malum AS pectin
 RUN apt-get update && apt-get install -y --no-install-recommends \
       make ninja-build cmake meson bison flex device-tree-compiler patch xz-utils g++ libexpat1-dev zlib1g-dev \
-      python3-pip mtools file \
+      python3-pip mtools file qemu-user \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=llvm /opt/llvm /opt/llvm
 COPY --from=llvm /usr/local/bin/rcodesign /usr/local/bin/
@@ -50,6 +50,8 @@ COPY pectin/ /app/pectin/
 RUN git init -q /opt/pectin && cd /opt/pectin \
  && git fetch -q --depth 1 https://github.com/Cosmo/pectin "$PECTIN_COMMIT" && git checkout -q FETCH_HEAD \
  && git apply /app/pectin/pectin-linux.patch && ln -s /app/pectin/shims/codesign /usr/bin/codesign
+# Runs Apple's Rosetta translator, a macOS program for ARM, in QEMU.
+RUN aarch64-linux-gnu-gcc -O2 -static -pthread -o /usr/local/bin/machorun /app/pectin/aot/machorun.c /app/pectin/aot/darwin.c -lm
 ENV PECTIN_DIR=/opt/pectin PECTIN_LLVM=/opt/llvm BUILDER_TARGET=pectin
 
 # Without --target, docker builds the last stage: Malum, as before.
