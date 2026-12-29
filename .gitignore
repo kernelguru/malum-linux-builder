@@ -6,3 +6,5 @@ __pycache__/
 *.dmg
 *.aea
 apfs-tool/apfs/
+*.xip
+pectin-sdk.tar.gz

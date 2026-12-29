@@ -63,8 +63,10 @@ legt den öffentlichen Teil vor `setup` als `data/account/ssh_key.pub` ab. macOS
 Dieselben Schritte mit [Pectin](https://github.com/Cosmo/pectin). Kernel, Grafiktreiber und das angepasste Rosetta baut
 der Container selbst. Dafür braucht er das macOS-SDK aus deinem eigenen Xcode.
 
-1. **SDK holen.** Auf dem Pi unter macOS `sh sdk-export.sh` ausführen (liegt in `pectin/pi`). Die Datei
-   `~/pectin-sdk.tar.gz` nach `data/sdk/` kopieren. Sie ist Apples Software und gehört nicht auf GitHub.
+1. **Xcode bereitlegen.** Die `.xip` von [Apple](https://developer.apple.com/download/all/) (kostenlose Apple-ID) nach
+   `data/sdk/` legen. Der Builder holt nur das macOS-SDK heraus, danach kann die Datei weg. Sie ist Apples Software und
+   gehört nicht auf GitHub. Alternative ohne `.xip`: `pectin/pi/sdk-export.sh` auf einem macOS mit Xcode ausführen und
+   `pectin-sdk.tar.gz` nach `data/sdk/` kopieren.
 2. **Bauen.**
 
    ```bash

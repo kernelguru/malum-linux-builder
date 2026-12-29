@@ -1,13 +1,14 @@
 """Pectin instead of Malum, on Linux: `builder.py --target pectin`.
 
 Pectin's own scripts build the kernel, the graphics driver and the adapted Rosetta. They call Apple's tools by name;
-pectin/shims stands in for those. The macOS SDK has to come from the user's own Xcode (pectin/pi/sdk-export.sh).
+pectin/shims stands in for those. The macOS SDK has to come from the user's own Xcode: its .xip in data/sdk.
 Downloads, raw images, APFS and packing are the builder's own steps.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import lzma
 import os
 import plistlib
 import shutil
@@ -15,6 +16,7 @@ import subprocess
 import sys
 import tarfile
 import zipfile
+import zlib
 from pathlib import Path
 from uuid import uuid4
 
@@ -63,35 +65,55 @@ def environment() -> dict:
 
 # --- check ----------------------------------------------------------------------------------------------------------
 
+SDK_FILES = ("MacOSX.sdk/usr/include/stdio.h", "MacOSX.sdk/usr/include/c++/v1/vector", "MacOSX.sdk/usr/lib/libSystem.tbd",
+             "MacOSX.sdk/usr/lib/libc++.tbd", "MacOSX.sdk/usr/lib/libexpat.tbd", "MacOSX.sdk/usr/lib/libz.tbd",
+             "MacOSX.sdk/System/Library/Frameworks/IOKit.framework/Headers/IOKitLib.h",
+             "MacOSX.sdk/System/Library/Frameworks/CoreFoundation.framework/Headers/CoreFoundation.h",
+             "rt/lib/darwin/libclang_rt.osx.a")
+
+
 def unpack_sdk() -> None:
-    """data/sdk/pectin-sdk.tar.gz, made on the Pi by pectin/pi/sdk-export.sh"""
-    archive, target = b.DATA / "sdk/pectin-sdk.tar.gz", home() / "sdk"
-    if not archive.is_file():
-        if (target / "MacOSX.sdk/usr/lib/libSystem.tbd").is_file():
+    """The macOS SDK from data/sdk: an Xcode .xip as Apple offers it, or pectin-sdk.tar.gz from pectin/pi/sdk-export.sh"""
+    box, target = b.DATA / "sdk", home() / "sdk"
+    found = sorted(box.glob("*.xip")) or sorted(box.glob("pectin-sdk.tar.gz"))
+    if not found:
+        if all((target / name).exists() for name in SDK_FILES):  # taken over earlier, the archive may go
             return
-        raise b.Failed("data/sdk/pectin-sdk.tar.gz fehlt. Auf dem Pi unter macOS erzeugen: sh sdk-export.sh "
-                       "(liegt in pectin/pi), dann hierher kopieren")
-    stamp = f"{archive.stat().st_size} {archive.stat().st_mtime_ns}"
+        raise b.Failed("Das macOS-SDK fehlt. Xcode von https://developer.apple.com/download/all/ als .xip nach data/sdk/ legen")
+    if len(found) > 1:
+        raise b.Failed(f"In data/sdk/ liegen mehrere Xcode-Archive: {', '.join(p.name for p in found)}. Bitte nur eins")
+    archive = found[0]
+    stamp = f"{archive.name} {archive.stat().st_size} {archive.stat().st_mtime_ns}"
     if (target / "stamp").is_file() and (target / "stamp").read_text() == stamp:
         return
+    part = target.with_name("sdk.part")
+    shutil.rmtree(part, ignore_errors=True)
+    part.mkdir(parents=True)
+    b.say(f"Hole das macOS-SDK aus {archive.name}")
+    if archive.suffix == ".xip":
+        sys.path.insert(0, str(HERE))
+        import xip
+        try:
+            xip.extract(archive, part, b.say)
+        except (ValueError, lzma.LZMAError, zlib.error) as error:
+            raise b.Failed(f"{archive.name}: {error}") from None
+    else:
+        with tarfile.open(archive) as f:
+            f.extractall(part, filter="tar")
+    if not (part / "MacOSX.sdk").is_dir():  # Xcode has one real folder and links with the version in their names
+        real = [path for path in part.glob("*.sdk") if path.is_dir() and not path.is_symlink()]
+        if len(real) != 1:
+            raise b.Failed(f"In {archive.name} fehlt das macOS-SDK")
+        (part / "MacOSX.sdk").unlink(missing_ok=True)
+        real[0].rename(part / "MacOSX.sdk")
+    if missing := [name for name in SDK_FILES if not (part / name).exists()]:
+        raise b.Failed(f"In {archive.name} fehlt {missing[0]}")
+    (part / "stamp").write_text(stamp)
     shutil.rmtree(target, ignore_errors=True)
-    target.mkdir(parents=True)
-    with tarfile.open(archive) as f:
-        f.extractall(target, filter="tar")
-    found = [path for path in target.glob("*.sdk") if path.is_dir() and not path.is_symlink()]
-    if len(found) != 1:
-        raise b.Failed("Im SDK-Archiv fehlt der Ordner MacOSX….sdk")
-    if found[0].name != "MacOSX.sdk":
-        found[0].rename(target / "MacOSX.sdk")
-    for name in ("MacOSX.sdk/usr/include/stdio.h", "MacOSX.sdk/usr/include/c++/v1/vector", "MacOSX.sdk/usr/lib/libSystem.tbd",
-                 "MacOSX.sdk/usr/lib/libc++.tbd", "MacOSX.sdk/usr/lib/libexpat.tbd", "MacOSX.sdk/usr/lib/libz.tbd",
-                 "MacOSX.sdk/System/Library/Frameworks/IOKit.framework/Headers/IOKitLib.h",
-                 "MacOSX.sdk/System/Library/Frameworks/CoreFoundation.framework/Headers/CoreFoundation.h",
-                 "rt/lib/darwin/libclang_rt.osx.a"):
-        if not (target / name).exists():
-            raise b.Failed(f"Im SDK-Archiv fehlt {name}. Bitte mit sdk-export.sh neu erzeugen")
-    (target / "stamp").write_text(stamp)
-    b.say("macOS-SDK ausgepackt")
+    part.rename(target)
+    settings = target / "MacOSX.sdk/SDKSettings.json"
+    version = json.loads(settings.read_text()).get("Version", "?") if settings.is_file() else "?"
+    b.say(f"macOS-SDK {version} liegt bereit. {archive.name} wird nicht mehr gebraucht")
 
 
 def check(args) -> None:
