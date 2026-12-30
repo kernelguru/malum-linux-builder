@@ -53,7 +53,7 @@ def home() -> Path:
 
 
 def output() -> Path:
-    return home() / "output"
+    return home() / "build/output"  # set by Pectin's Makefile
 
 
 def environment() -> dict:
@@ -206,6 +206,12 @@ def apple(_args) -> None:
 
 # --- kernel, driver, Rosetta --------------------------------------------------------------------------------------------
 
+def missing_file() -> None:
+    for name in ("BOOT/kernel_2712.img", "Library/GPUBundles/PectinMetal.bundle/Contents/MacOS/PectinMetal", AOT):
+        if not (output() / name).is_file():
+            raise b.Failed(f"{output() / name} fehlt, zuerst den Schritt driver ausführen")
+
+
 def driver(_args) -> None:
     """`make runtime` of Pectin: Mesa, LLVM, the Metal plug-in, the adapted Rosetta, then the kernel that trusts them."""
     unpack_sdk()
@@ -233,6 +239,7 @@ def driver(_args) -> None:
         first = next((i for i, line in enumerate(lines) if "error:" in line or "Error" in line), len(lines))
         print("\n".join(["…", *lines[max(0, first - 5):first + 25], "… Ende des Protokolls:", *lines[-25:]]), flush=True)
         raise b.Failed("make runtime ist fehlgeschlagen, siehe data/pectin/driver.log")
+    missing_file()
     for line in log.read_text(errors="replace").splitlines():
         if line.startswith(("CDHASH_", "Verified ", "26B131 compat")):
             b.say(line)
@@ -295,7 +302,7 @@ def translate(key: str) -> bool:
         raise b.Failed("Apples Intel-Bibliotheken fehlen")
     made = box / "translations"
     made.mkdir()
-    b.say(f"Übersetze {len(names)} Intel-Bibliotheken in QEMU. Das kann Stunden dauern, Protokoll: data/pectin/translate.log")
+    b.say(f"Übersetze {len(names)} Intel-Bibliotheken in QEMU. Das dauert je Datei einige Minuten, Protokoll: data/pectin/translate.log")
     for i, name in enumerate(names):
         b.tool("get", f"{folder}/{name}", box / name)
         if not work(box / name, made / f"aot_shared_cache.{i}"):
@@ -334,6 +341,7 @@ def rosetta(args) -> None:
     if args.size_gib << 30 < INTEL_BYTES:
         b.say("Unter 64 GB lässt Pectin Intel-Apps weg, also gibt es nichts zu übersetzen")
         return
+    missing_file()
     key = hashlib.sha256((output() / AOT).read_bytes()).hexdigest()
     if translations():
         made = b.DATA / "translations/translator.sha256"
@@ -547,7 +555,7 @@ def setup(args) -> None:
         box = stage / "aot"
         box.mkdir()
         for path in translations():
-            shutil.copy(path, box)
+            os.link(path, box / path.name)  # more than 7 GB together
             (box / path.name).chmod(0o755)
             os.chown(box / path.name, 0, 0)
         b.tool("put", box, folder)
