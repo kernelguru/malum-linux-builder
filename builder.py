@@ -530,7 +530,7 @@ def main() -> int:
     global TARGET
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("step", nargs="*", metavar="SCHRITT", help=f"all (Standard) oder einzeln: {', '.join(STEPS + EXTRA)}; "
-                    "bei Pectin statt kernel: apple, driver, rosetta")
+                    "bei Pectin statt kernel: apple, driver, rosetta, dazu update für einen Pi, auf dem es schon läuft")
     ap.add_argument("--target", choices=("malum", "pectin"), default=os.environ.get("BUILDER_TARGET", "malum"),
                     help="welches macOS-für-den-Pi-Projekt ins Image kommt")
     ap.add_argument("--size-gib", type=int, help="Größe des Images (Standard 28, bei Pectin 29; Intel-Apps ab 60)")
@@ -554,7 +554,7 @@ def main() -> int:
     if steps == ["all"]:
         steps = list(order)
     args.steps = steps
-    unknown = set(steps) - set(order + EXTRA)
+    unknown = set(steps) - set(order + EXTRA + (("update",) if TARGET == "pectin" else ()))
     if unknown:
         ap.error(f"unbekannter Schritt: {', '.join(unknown)}")
     lib = extract_ipsw.find_liblzfse()

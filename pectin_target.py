@@ -36,6 +36,7 @@ STEPS = ("check", "download", "decrypt", "convert", "apple", "driver", "rosetta"
 ROSETTA_IMAGE = "rosetta-libraries.dmg"
 ROSETTA_DIGEST = "sha256:d2d35e62654a74b0eb9eaa71fe49733ca2d70c0b239af38054772f38b8d97551"  # Pectin's restore.py
 KERNELCACHE = "b9dd1cdf46a499b43fbd2a304ee0da2a2311bfbde5f7bc7bd1cf1e3b9c4b8142"
+MAC_KERNELCACHE = "2d5bd65de9a4e6b6df5bea206b782fc81dd4f7506c7f201c7f4073a6c6ef429c"
 DEVICE_TREE = "c37e061292b2f9c21f5f30c735f0fa5702dd3dd8cd1606b3189e4dce50946903"
 CACHES = ("Ap,BaseSystemTrustCache", "StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache")
 DYLD = "System/Library/dyld"
@@ -181,12 +182,21 @@ def convert(args) -> None:
     b.tool("info", b.source(ROSETTA_IMAGE))
 
 
+def mac_kernel(archive: zipfile.ZipFile) -> dict:
+    """The kernel of a Mac17,7 in the same manifest. Pectin takes its drivers for USB serial ports."""
+    found = [i["Manifest"]["KernelCache"] for i in plistlib.loads(archive.read("BuildManifest.plist"))["BuildIdentities"]
+             if (i["Info"]["DeviceClass"], i["Info"]["Variant"]) == ("j714cap", media.IDENTITY[1])]
+    if len(found) != 1:
+        raise b.Failed("Im IPSW fehlt der Kernel des Mac17,7")
+    return found[0]
+
+
 def apple(_args) -> None:
     """The parts of the IPSW the kernel is made from, checked against the manifest and Pectin's own digests."""
     target = home() / "inputs/apple"
     target.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(b.ipsw()) as archive:
-        manifest = media.manifest_identity(archive)
+        manifest = {**media.manifest_identity(archive), "MacKernelCache": mac_kernel(archive)}
 
         def read(key: str) -> tuple:
             data, name = archive.read(manifest[key]["Info"]["Path"]), Path(manifest[key]["Info"]["Path"]).name
@@ -197,7 +207,8 @@ def apple(_args) -> None:
         for key in CACHES:
             name, data = read(key)
             (target / name).write_bytes(data)
-        for key, name, digest in (("KernelCache", "vma2_raw.img", KERNELCACHE), ("DeviceTree", "DeviceTree.vma2macosap.bin", DEVICE_TREE)):
+        for key, name, digest in (("KernelCache", "vma2_raw.img", KERNELCACHE), ("MacKernelCache", "mac_raw.img", MAC_KERNELCACHE),
+                                  ("DeviceTree", "DeviceTree.vma2macosap.bin", DEVICE_TREE)):
             plain = extract_ipsw.unwrap_im4p(read(key)[1])
             if hashlib.sha256(plain).hexdigest() != digest:
                 raise b.Failed(f"{name} hat nicht die Prüfsumme, die Pectin erwartet")
@@ -218,7 +229,7 @@ def driver(_args) -> None:
     unpack_sdk()
     try_sdk()
     inputs = home() / "inputs"
-    if not (inputs / "apple/vma2_raw.img").is_file():
+    if not all((inputs / "apple" / name).is_file() for name in ("vma2_raw.img", "mac_raw.img")):
         raise b.Failed("zuerst den Schritt apple ausführen")
     build = PECTIN / "build"
     (home() / "build").mkdir(parents=True, exist_ok=True)
@@ -422,8 +433,41 @@ def copies(target: str, with_intel: bool) -> list:
     return b.copies(target) + ([(f"{b.source(ROSETTA_IMAGE)}:first", f"{target}:preboot:/Cryptexes/Rosetta")] if with_intel else [])
 
 
+def update(_args) -> None:
+    """The new kernel and driver for a Pi that already runs this builder's Pectin, with a script that installs them."""
+    missing_file()
+    layout, box, out = pectin_layout(), home() / "pectin-update", b.DATA / "out/pectin-update.tar.gz"
+    shutil.rmtree(box, ignore_errors=True)
+    box.mkdir()
+    shutil.copytree(output() / "BOOT", box / "BOOT")
+    (box / "BOOT/nvram.bin").write_bytes(layout.empty_banks())
+    shutil.copytree(output() / "Library/GPUBundles/PectinMetal.bundle", box / "PectinMetal.bundle")
+    for name in ("lib/libRosettaAot.dylib", "libexec/oah/libRosettaRuntime"):  # only to compare
+        (box / "rosetta" / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(output() / "Library/Apple/usr" / name, box / "rosetta" / name)
+    shutil.copy(HERE / "pi/update.sh", box)
+    files = sorted(p for p in box.rglob("*") if p.is_file())
+    (box / "SHA256SUMS").write_text("".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(box)}\n" for p in files))
+    out.parent.mkdir(exist_ok=True)
+    with tarfile.open(out, "w:gz") as archive:
+        archive.add(box, box.name, filter=lambda info: info.replace(uid=0, gid=0, uname="", gname="", deep=False))
+    shutil.rmtree(box)
+    b.say(f"{out}: {out.stat().st_size / 1e6:.0f} MB. Auf dem Pi auspacken und dort `sudo sh update.sh` starten")
+
+
+def pectin_layout():
+    """Pectin's layout.py. Malum has another module called nvram, so Pectin's has to be found first."""
+    folder = str(PECTIN / "platform/device-tree")
+    sys.path.insert(0, folder)
+    try:
+        import layout
+    finally:
+        sys.path.remove(folder)
+    return layout
+
+
 def image(args) -> None:
-    import layout
+    layout = pectin_layout()
 
     kernel = output() / "BOOT/kernel_2712.img"
     if not kernel.is_file():
@@ -454,6 +498,7 @@ def image(args) -> None:
     template = (PECTIN / "config/cmdline.txt").read_text()
     (boot / "cmdline.txt").write_text(layout.boot_command(template, root, hdmi_boot="verbose" if args.verbose_boot else "logo"))
     (boot / ".metadata_never_index").touch()
+    (boot / "nvram.bin").write_bytes(layout.empty_banks())  # macOS keeps settings there, see Pectin's docs/runtime.md
     write_boot(part, table[1], boot)
     (home() / "image.json").write_text(json.dumps({"root": str(root), "intel": with_intel}))
     b.say(f"Image angelegt: {args.size_gib} GiB, belegt {part.stat().st_blocks * 512 / 1e9:.1f} GB")

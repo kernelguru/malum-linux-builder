@@ -96,6 +96,15 @@ QEMU, der die nötigen Systemfunktionen von macOS nachbildet. Fehlt eine, zeigt 
 geht ohne Intel-Apps weiter. Dann bleibt der Umweg über den Pi: `data/pectin/pi-rosetta` auf den Pi kopieren, dort
 `sh translate.sh` ausführen, den Ordner `translations` nach `data/` zurückkopieren und den Befehl oben wiederholen.
 
+**Ein laufendes Pectin aktualisieren**, ohne die Platte neu zu beschreiben:
+
+```bash
+pb run --rm builder apple driver update
+```
+
+`data/out/pectin-update.tar.gz` auf den Pi kopieren, dort auspacken und im Ordner `sudo sh update.sh` ausführen. Das
+Skript legt vorher eine Sicherung mit `zurueck.sh` an.
+
 Startet der Pi nicht: `--verbose-boot` beim Schritt `image` zeigt Meldungen statt des Logos.
 
 ## Image per Samba holen
