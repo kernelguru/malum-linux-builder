@@ -138,7 +138,11 @@ def check(args) -> None:
 # --- downloads --------------------------------------------------------------------------------------------------------
 
 def decrypt(args) -> None:
-    media.IMAGES["Cryptex1,RosettaOS"] = (ROSETTA_IMAGE, ROSETTA_DIGEST)
+    with zipfile.ZipFile(b.ipsw()) as archive:
+        with archive.open(media.manifest_identity(archive)["Cryptex1,RosettaOS"]["Info"]["Path"]) as f:
+            encrypted = f.read(4) == b"AEA1"
+    # Like AppOS this one isn't encrypted in 27.2.1. Without a digest here it's checked against Apple's manifest.
+    media.IMAGES["Cryptex1,RosettaOS"] = (ROSETTA_IMAGE, ROSETTA_DIGEST if encrypted else None)
     b.decrypt(args)
 
 
