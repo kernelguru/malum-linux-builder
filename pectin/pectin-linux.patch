@@ -117,7 +117,7 @@ index 3141214..8cd150c 100644
 +xargs "$TOOLS/llvm-ar" rcs "$ROOT/lib/$ARCH/libllvm.a" < objects
 +echo "$revision" > "$ROOT/.revision-$ARCH"
 diff --git a/third_party/mesa/build.sh b/third_party/mesa/build.sh
-index aff9758..9a7fc05 100644
+index aff9758..22dc52e 100644
 --- a/third_party/mesa/build.sh
 +++ b/third_party/mesa/build.sh
 @@ -41,6 +41,7 @@ export PYTHONPATH="$INPUTS/pydeps${PYTHONPATH:+:$PYTHONPATH}"
@@ -152,7 +152,36 @@ index aff9758..9a7fc05 100644
  fi
  
  if [ ! -f "$BUILD/build.ninja" ]; then
-@@ -120,4 +132,5 @@ cat > "$OUT/mesa.flags" <<EOF
+@@ -91,6 +103,13 @@ TARGETS=(
+ ninja -C "$BUILD" "${TARGETS[@]}"
+ 
+ # One fat archive is easier to link into the bundle and the tests.
++unpack() { # ARCHIVE DIRECTORY; on Linux, Meson makes thin archives, which only name their objects
++  if [[ "$(head -c 7 "$1")" == '!<thin>' ]]; then
++    "$AR" t "$1" | while IFS= read -r o; do cp "$o" "$2/"; done
++  else
++    (cd "$2" && "$AR" x "$1")
++  fi
++}
+ COMBINED="$OUTLIB/libpectin_mesa.a"
+ rm -f "$COMBINED"
+ TMP="$(mktemp -d "$OUT/.ar.XXXXXX")"
+@@ -98,12 +117,12 @@ i=0
+ for t in "${TARGETS[@]}"; do
+   [ "$t" = "src/broadcom/libbroadcom_v3d.a" ] && continue   # link_whole duplicate of the parts
+   i=$((i+1)); d="$TMP/$i"; mkdir -p "$d"
+-  (cd "$d" && "$AR" x "$BUILD/$t")
++  unpack "$BUILD/$t" "$d"
+   for o in "$d"/*.o; do mv "$o" "$d/${i}_$(basename "$o")"; done
+ done
+ # libbroadcom_v3d's own objects (clif_dump, device_info, debug, util)
+ i=$((i+1)); d="$TMP/$i"; mkdir -p "$d"
+-(cd "$d" && "$AR" x "$BUILD/src/broadcom/libbroadcom_v3d.a")
++unpack "$BUILD/src/broadcom/libbroadcom_v3d.a" "$d"
+ for o in "$d"/*.o; do
+   case "$(basename "$o")" in
+     clif_clif_dump.c.o|common_v3d_device_info.c.o|common_v3d_debug.c.o|common_v3d_util.c.o) mv "$o" "$d/${i}_$(basename "$o")";;
+@@ -120,4 +139,5 @@ cat > "$OUT/mesa.flags" <<EOF
  -I$BUILD/src -I$BUILD/src/broadcom -I$BUILD/src/broadcom/cle -I$BUILD/src/compiler -I$BUILD/src/compiler/nir
  EOF
  echo "-lexpat -lz -lc++" > "$OUT/mesa.libs"
