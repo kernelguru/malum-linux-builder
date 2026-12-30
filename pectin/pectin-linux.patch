@@ -117,7 +117,7 @@ index 3141214..8cd150c 100644
 +xargs "$TOOLS/llvm-ar" rcs "$ROOT/lib/$ARCH/libllvm.a" < objects
 +echo "$revision" > "$ROOT/.revision-$ARCH"
 diff --git a/third_party/mesa/build.sh b/third_party/mesa/build.sh
-index aff9758..22dc52e 100644
+index aff9758..7f01afe 100644
 --- a/third_party/mesa/build.sh
 +++ b/third_party/mesa/build.sh
 @@ -41,6 +41,7 @@ export PYTHONPATH="$INPUTS/pydeps${PYTHONPATH:+:$PYTHONPATH}"
@@ -181,9 +181,12 @@ index aff9758..22dc52e 100644
  for o in "$d"/*.o; do
    case "$(basename "$o")" in
      clif_clif_dump.c.o|common_v3d_device_info.c.o|common_v3d_debug.c.o|common_v3d_util.c.o) mv "$o" "$d/${i}_$(basename "$o")";;
-@@ -120,4 +139,5 @@ cat > "$OUT/mesa.flags" <<EOF
+@@ -119,5 +138,8 @@ cat > "$OUT/mesa.flags" <<EOF
+ -I$MESA/src/compiler/nir -I$MESA/src/gallium/include -I$MESA/src/mesa
  -I$BUILD/src -I$BUILD/src/broadcom -I$BUILD/src/broadcom/cle -I$BUILD/src/compiler -I$BUILD/src/compiler/nir
  EOF
++# graphics/flags.sh knows what Mesa found out about macOS. For Linux, take it from Mesa's own build.
++[[ "$ARCH" != host ]] || grep -oE -- '-DHAVE_[A-Z0-9_]+' "$BUILD/compile_commands.json" | sort -u >> "$OUT/mesa.flags"
  echo "-lexpat -lz -lc++" > "$OUT/mesa.libs"
 +[[ "$ARCH" != host ]] || echo "-lexpat -lz -lstdc++ -lm -lpthread -ldl" > "$OUT/mesa.libs"
  echo "OK: $COMBINED ($(du -h "$COMBINED" | cut -f1))"
