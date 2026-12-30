@@ -11,6 +11,7 @@ import json
 import lzma
 import os
 import plistlib
+import resource
 import shutil
 import subprocess
 import sys
@@ -253,6 +254,12 @@ def qemu() -> str | None:
     return shutil.which("qemu-aarch64") or shutil.which("qemu-aarch64-static")
 
 
+def memory() -> tuple:
+    """GB of memory and swap: all, available"""
+    v = {line.split(":")[0]: int(line.split()[1]) / 1e6 for line in Path("/proc/meminfo").read_text().splitlines()}
+    return v["MemTotal"] + v["SwapTotal"], v["MemAvailable"] + v["SwapFree"]
+
+
 def translator(library: Path, box: Path, log: Path):
     """Apple's helper with this libRosettaAot.dylib, run in QEMU by machorun: a function that translates one file of the
     shared cache. None if functions of macOS are missing."""
@@ -268,20 +275,37 @@ def translator(library: Path, box: Path, log: Path):
         return None
 
     def work(cache: Path, result: Path) -> bool:
+        threads = os.cpu_count() or 1
+        while (code := once(cache, result, threads)) == -9:  # killed, as the memory ran out
+            total, free = memory()
+            if threads == 1:
+                raise b.Failed(f"Der Arbeitsspeicher reicht nicht für {cache.name} ({total:.0f} GB samt Auslagerung, {free:.0f} GB frei). "
+                               "Mehr Speicher geben oder eine Auslagerungsdatei anlegen, dann geht es an dieser Stelle weiter")
+            threads = max(1, threads // 3)
+            b.say(f"Der Arbeitsspeicher war voll ({total:.0f} GB samt Auslagerung). Neuer Versuch mit {threads} statt mehr Threads")
+        return code == 0
+
+    def once(cache: Path, result: Path, threads: int) -> int:
+        """0: it worked, otherwise the exit code or 1"""
         begun = time.monotonic()
+        result.unlink(missing_ok=True)
         with cache.open("rb") as source, result.open("xb+") as out, log.open("a") as text:
             text.write(f"--- {cache.name}\n")
             text.flush()
             files = source.fileno(), out.fileno()
-            code = subprocess.run([*run, helper, *map(str, files)], pass_fds=files, stdout=text, stderr=text).returncode
+            code = subprocess.run([*run, helper, *map(str, files)], pass_fds=files, stdout=text, stderr=text,
+                                  env={**os.environ, "MACHORUN_THREADS": str(threads)}).returncode
             out.seek(0)
             good = code == 0 and out.read(8) == b"AotCache"
+        if code == -9:
+            return code
         if not good:
             print("\n".join(log.read_text(errors="replace").splitlines()[-20:]), flush=True)
             b.say(f"Die Übersetzung von {cache.name} ist gescheitert (Code {code}), siehe data/pectin/{log.name}")
-            return False
-        b.say(f"{cache.name} übersetzt: {result.stat().st_size / 1e6:.0f} MB in {(time.monotonic() - begun) / 60:.0f} Minuten")
-        return True
+            return code or 1
+        b.say(f"{cache.name} übersetzt: {result.stat().st_size / 1e6:.0f} MB in {(time.monotonic() - begun) / 60:.1f} Minuten, "
+              f"Speicherbedarf bisher höchstens {resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1e6:.1f} GB")
+        return 0
 
     return work
 
@@ -300,20 +324,29 @@ def translate(key: str) -> bool:
                    if name.startswith("dyld_shared_cache_x86_64") and not name.endswith((".atlas", ".map")))
     if not names:
         raise b.Failed("Apples Intel-Bibliotheken fehlen")
-    made = box / "translations"
-    made.mkdir()
+    made = home() / "translations.part"  # finished files stay when a later one fails
+    if not (made / "key").is_file() or (made / "key").read_text() != key:
+        shutil.rmtree(made, ignore_errors=True)
+        made.mkdir()
+        (made / "key").write_text(key)
+    b.say("Arbeitsspeicher samt Auslagerung: {:.0f} GB, davon frei: {:.0f} GB".format(*memory()))
     b.say(f"Übersetze {len(names)} Intel-Bibliotheken in QEMU. Das dauert je Datei einige Minuten, Protokoll: data/pectin/translate.log")
     for i, name in enumerate(names):
-        b.tool("get", f"{folder}/{name}", box / name)
-        if not work(box / name, made / f"aot_shared_cache.{i}"):
-            return False
-        (box / name).unlink()
+        result = made / f"aot_shared_cache.{i}"
+        if not result.is_file():
+            b.tool("get", f"{folder}/{name}", box / name)
+            if not work(box / name, box / "result"):
+                return False
+            (box / name).unlink()
+            (box / "result").rename(result)
         b.say(f"{i + 1} von {len(names)} fertig")
+    (made / "key").unlink()
     (made / "translator.sha256").write_text(key + "\n")
     if target.is_dir() and not any(target.iterdir()):
         target.rmdir()
     made.rename(target)
     shutil.rmtree(box)
+    shutil.rmtree(home() / "pi-rosetta", ignore_errors=True)  # not needed any more
     return True
 
 

@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/futex.h>
+#include <malloc.h>
 #include <math.h>
 #include <pthread.h>
 #include <sched.h>
@@ -326,7 +327,10 @@ int v_vm_remap(uint32_t task, uint64_t *target, uint64_t size, uint64_t mask, in
         if (length > end - at) length = end - at;
         /* A private mapping of a file could have been written to, then only its memory tells. Reading is all the helper does. */
         if (!r.size) die("mach_vm_remap: nothing known about %llx", (unsigned long long)at);
-        if (copy) memcpy((void *)to, (void *)at, length);
+        if (copy && r.fd == ram) {
+            /* oahd-helper gives the source back right after this, so the target gets its pages. Saves a gigabyte. */
+            if (map(to, length, prot, r.flags, ram, r.offset + (at - r.start), 1) == MAP_FAILED) return 3;
+        } else if (copy) memcpy((void *)to, (void *)at, length);
         else if (map(to, length, r.flags & MAP_PRIVATE ? PROT_READ : prot, r.flags, r.fd, r.offset + (at - r.start), 1) == MAP_FAILED) return 3;
         if (!copy && r.flags & MAP_PRIVATE) {
             if (memcmp((void *)to, (void *)at, length < PAGE ? length : PAGE)) die("mach_vm_remap: a changed file mapping isn't supported");
@@ -351,7 +355,6 @@ static int type_posix(void **p, size_t a, size_t n, uint64_t t) { (void)t; retur
 static void *type_valloc(size_t n, uint64_t t) { return type_aligned(PAGE, n, t); }
 static void *s_valloc(size_t n) { return type_aligned(PAGE, n, 0); }
 static void *s_reallocf(void *p, size_t n) { void *q = realloc(p, n); if (!q) free(p); return q; }
-extern size_t malloc_usable_size(void *);
 
 static void *memcpy_chk(void *a, const void *b, size_t n, size_t m) { if (n > m) die("buffer overflow"); return memcpy(a, b, n); }
 static void *memmove_chk(void *a, const void *b, size_t n, size_t m) { if (n > m) die("buffer overflow"); return memmove(a, b, n); }
@@ -592,16 +595,19 @@ static void s_dispatch_once_f(uint64_t *state, void *c, void (*f)(void *)) { onc
 /* On all cores, as macOS does it. The caller works, too. Inside of it, a second one runs on its thread alone. */
 struct apply { size_t next, count; struct block *block; void *context; void (*function)(void *, size_t); };
 static __thread int applying;
+static long most_threads;
 static void *apply_some(void *p) {
     struct apply *a = p;
     applying++;
-    for (size_t i; (i = __atomic_fetch_add(&a->next, 1, __ATOMIC_RELAXED)) < a->count;)
+    for (size_t i; (i = __atomic_fetch_add(&a->next, 1, __ATOMIC_RELAXED)) < a->count;) {
         if (a->block) PLAIN(a->block->invoke)(a->block, i); else a->function(a->context, i);
+        if (applying == 1 && i % 16 == 15) malloc_trim(0); /* what one image needed isn't of use for the others */
+    }
     applying--;
     return NULL;
 }
 static void apply(struct apply a) {
-    long threads = applying ? 1 : sysconf(_SC_NPROCESSORS_ONLN), made = 0;
+    long threads = applying ? 1 : most_threads, made = 0;
     if ((size_t)threads > a.count) threads = a.count;
     if (threads > 64) threads = 64;
     pthread_t list[64];
@@ -847,6 +853,11 @@ void darwin_start(const char *program) {
     const char *slash = strrchr(program, '/');
     program_name = slash ? slash + 1 : program;
     tracing = getenv("MACHORUN_TRACE") != NULL;
+    const char *threads = getenv("MACHORUN_THREADS");
+    most_threads = threads && atoi(threads) > 0 ? atoi(threads) : sysconf(_SC_NPROCESSORS_ONLN);
+    mallopt(M_ARENA_MAX, 4); /* less memory lost between the threads */
+    mallopt(M_MMAP_THRESHOLD, 1 << 20);
+    mallopt(M_TRIM_THRESHOLD, 1 << 20);
     common_page();
     v_stdout = stdout;
     v_stderr = stderr;
