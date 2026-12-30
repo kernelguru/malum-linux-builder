@@ -117,7 +117,7 @@ index 3141214..8cd150c 100644
 +xargs "$TOOLS/llvm-ar" rcs "$ROOT/lib/$ARCH/libllvm.a" < objects
 +echo "$revision" > "$ROOT/.revision-$ARCH"
 diff --git a/third_party/mesa/build.sh b/third_party/mesa/build.sh
-index aff9758..8bb0042 100644
+index aff9758..9a7fc05 100644
 --- a/third_party/mesa/build.sh
 +++ b/third_party/mesa/build.sh
 @@ -41,6 +41,7 @@ export PYTHONPATH="$INPUTS/pydeps${PYTHONPATH:+:$PYTHONPATH}"
@@ -128,7 +128,7 @@ index aff9758..8bb0042 100644
  cat > "$NATIVE" <<EOF
  [binaries]
  c = '$CC'
-@@ -56,9 +57,15 @@ cpp_link_args = ['-arch', '$ARCH', '-mmacosx-version-min=15.0', '-isysroot', '$S
+@@ -56,9 +57,20 @@ cpp_link_args = ['-arch', '$ARCH', '-mmacosx-version-min=15.0', '-isysroot', '$S
  objc_args = ['-arch', '$ARCH', '-mmacosx-version-min=15.0', '-isysroot', '$SDK']
  objc_link_args = ['-arch', '$ARCH', '-mmacosx-version-min=15.0', '-isysroot', '$SDK']
  EOF
@@ -140,6 +140,11 @@ index aff9758..8bb0042 100644
 +machine=(--cross-file "$OUT/cross")
 +else
 +# The fixed programs are compiled during the build, by a Mesa for this computer.
++# As in macOS that one has no use for libdrm, which Mesa asks for on Linux.
++if grep -q "^system_has_kms_drm = .*'linux', " "$MESA/meson.build"; then
++    sed -i "/^system_has_kms_drm = /s/'linux', //" "$MESA/meson.build"
++fi
++grep -q "^system_has_kms_drm = \['openbsd'" "$MESA/meson.build" || { echo "Mesa's libdrm check has changed" >&2; exit 1; }
 +CC="${HOST_CC:-clang}" CXX="${HOST_CXX:-clang++}" AR="$(xcrun -f ar)"
 +unset SDKROOT
 +export CC CXX CFLAGS="-I$DEPS/compat/include" CXXFLAGS="-I$DEPS/compat/include"
@@ -147,7 +152,7 @@ index aff9758..8bb0042 100644
  fi
  
  if [ ! -f "$BUILD/build.ninja" ]; then
-@@ -120,4 +127,5 @@ cat > "$OUT/mesa.flags" <<EOF
+@@ -120,4 +132,5 @@ cat > "$OUT/mesa.flags" <<EOF
  -I$BUILD/src -I$BUILD/src/broadcom -I$BUILD/src/broadcom/cle -I$BUILD/src/compiler -I$BUILD/src/compiler/nir
  EOF
  echo "-lexpat -lz -lc++" > "$OUT/mesa.libs"
