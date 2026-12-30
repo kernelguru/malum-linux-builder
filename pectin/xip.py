@@ -1,6 +1,7 @@
 """Take the macOS SDK and one compiler library out of an Xcode .xip, on Linux and without unpacking all of Xcode.
 
 A .xip is a xar archive. Its member Content is a pbzx stream, xz blocks of 16 MB, that holds a cpio archive.
+Identical files are hard links there: the first has the data, the others only a placeholder of the same size.
 """
 from __future__ import annotations
 
@@ -8,6 +9,7 @@ import collections
 import hashlib
 import lzma
 import os
+import shutil
 import struct
 import sys
 import time
@@ -19,6 +21,8 @@ from pathlib import Path
 SDKS = "/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/"
 CLANG = "/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/"
 RUNTIME = "/lib/darwin/libclang_rt.osx.a"
+PLACEHOLDER = b"NULLcanary"
+ASIDE = 64 << 20  # linked files outside the SDK are kept up to this size, as one inside may need their data
 SKIP = ("/usr/share/", "/usr/lib/swift/")
 
 
@@ -28,6 +32,10 @@ def place(name: str) -> str | None:
         rest = name.split(SDKS, 1)[1]
         return None if ".swiftmodule" in rest or any(part in f"/{rest}/" for part in SKIP) else rest
     return "rt" + RUNTIME if CLANG in name and name.endswith(RUNTIME) else None
+
+
+def placeholder(body: bytes) -> bool:
+    return len(body) <= ASIDE and body == PLACEHOLDER[:len(body)].ljust(len(body), b"\0")
 
 
 def content(f) -> tuple:
@@ -110,7 +118,8 @@ def extract(xip: Path, target: Path, say=print) -> None:
             last = time.monotonic()
             say(f"Lese Xcode: {100 * done / length:.0f} %")
 
-    seen, count = {}, 0
+    seen, count, aside = {}, 0, target / "links"
+    aside.mkdir()
     with xip.open("rb") as f:
         start, length, want = content(f)
         f.seek(start)
@@ -127,8 +136,12 @@ def extract(xip: Path, target: Path, say=print) -> None:
             if name == "TRAILER!!!":
                 break
             where = place(name)
-            body = reader.read(size, keep=where is not None)
+            linked = links > 1 and mode & 0o170000 == 0o100000
+            body = reader.read(size, keep=where is not None or (linked and node not in seen and size <= ASIDE))
             if where is None:
+                if linked and node not in seen and len(body) == size and not placeholder(body):
+                    seen[node] = aside / node.decode()
+                    seen[node].write_bytes(body)
                 continue
             if ".." in Path(where).parts or where.startswith("/"):
                 raise ValueError(f"unsicherer Name in der .xip: {name}")
@@ -144,14 +157,18 @@ def extract(xip: Path, target: Path, say=print) -> None:
             if kind == 0o120000:
                 os.symlink(body.decode(), path)
             elif kind == 0o100000:
-                if links > 1 and node in seen and not size:
-                    body = seen[node].read_bytes()
+                if linked and placeholder(body):
+                    if node in seen:
+                        body = seen[node].read_bytes()
+                    if len(body) != size or (size and placeholder(body)):
+                        raise ValueError(f"zu {name} fehlt in der .xip der Inhalt")
                 path.write_bytes(body)
-                if links > 1:
+                if linked:
                     seen.setdefault(node, path)
                 count += 1
         for _ in pieces:  # the rest of the stream, for the checksum
             pass
+    shutil.rmtree(aside)
     if want and digest.hexdigest() != want:
         raise ValueError("die Prüfsumme der .xip stimmt nicht, bitte neu herunterladen")
     say(f"{count} Dateien aus Xcode übernommen")

@@ -75,18 +75,43 @@ SDK_FILES = ("MacOSX.sdk/usr/include/stdio.h", "MacOSX.sdk/usr/include/c++/v1/ve
              "rt/lib/darwin/libclang_rt.osx.a")
 
 
+IMPORT = "2 "  # raised when an SDK that was taken over earlier has to be read again
+
+
+def try_sdk() -> None:
+    """Compile and link a little against the SDK, so trouble with it shows here and not somewhere in Mesa."""
+    source, made = home() / "try.cpp", home() / "try"
+    source.write_text("#include <errno.h>\n#include <limits.h>\n#include <math.h>\n#include <pthread.h>\n#include <stdio.h>\n"
+                      "#include <stdlib.h>\n#include <string.h>\n#include <sys/mman.h>\n#include <sys/stat.h>\n#include <time.h>\n"
+                      "#include <unistd.h>\n#ifdef __cplusplus\n#include <string>\n#include <vector>\n#endif\n"
+                      "int main(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); puts(\"\"); return sysconf(_SC_PHYS_PAGES) > INT_MAX; }\n")
+    sdk = home() / "sdk/MacOSX.sdk"
+    for arch in ("arm64", "x86_64"):
+        for tool, kind in (("mac-clang", "c"), ("mac-clang++", "c++")):
+            done = subprocess.run([HERE / "shims" / tool, "-arch", arch, "-mmacosx-version-min=15.0", "-isysroot", sdk, "-x", kind, source, "-o", made],
+                                  env=environment(), text=True, errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            if done.returncode:
+                print("\n".join(done.stdout.splitlines()[:40]), flush=True)
+                raise b.Failed(f"Mit dem macOS-SDK lässt sich nichts übersetzen ({kind}, {arch}), siehe oben")
+    source.unlink()
+    made.unlink()
+    b.say("Das macOS-SDK funktioniert mit dem Compiler im Container")
+
+
 def unpack_sdk() -> None:
     """The macOS SDK from data/sdk: an Xcode .xip as Apple offers it, or pectin-sdk.tar.gz from pectin/pi/sdk-export.sh"""
     box, target = b.DATA / "sdk", home() / "sdk"
     found = sorted(box.glob("*.xip")) or sorted(box.glob("pectin-sdk.tar.gz"))
     if not found:
         if all((target / name).exists() for name in SDK_FILES):  # taken over earlier, the archive may go
-            return
+            if (target / "stamp").read_text().startswith(IMPORT):
+                return
+            raise b.Failed("Das macOS-SDK wurde unvollständig übernommen. Die Xcode-.xip bitte noch einmal nach data/sdk/ legen")
         raise b.Failed("Das macOS-SDK fehlt. Xcode von https://developer.apple.com/download/all/ als .xip nach data/sdk/ legen")
     if len(found) > 1:
         raise b.Failed(f"In data/sdk/ liegen mehrere Xcode-Archive: {', '.join(p.name for p in found)}. Bitte nur eins")
     archive = found[0]
-    stamp = f"{archive.name} {archive.stat().st_size} {archive.stat().st_mtime_ns}"
+    stamp = f"{IMPORT}{archive.name} {archive.stat().st_size} {archive.stat().st_mtime_ns}"
     if (target / "stamp").is_file() and (target / "stamp").read_text() == stamp:
         return
     part = target.with_name("sdk.part")
@@ -183,6 +208,7 @@ def apple(_args) -> None:
 def driver(_args) -> None:
     """`make runtime` of Pectin: Mesa, LLVM, the Metal plug-in, the adapted Rosetta, then the kernel that trusts them."""
     unpack_sdk()
+    try_sdk()
     inputs = home() / "inputs"
     if not (inputs / "apple/vma2_raw.img").is_file():
         raise b.Failed("zuerst den Schritt apple ausführen")
