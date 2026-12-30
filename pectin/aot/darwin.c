@@ -589,8 +589,32 @@ static int s_pthread_once(uint64_t *state, void (*f)(void)) { once(state, run_vo
 struct block { void *isa; int flags, reserved; void (*invoke)(); };
 static void s_dispatch_once(uint64_t *state, struct block *b) { once(state, (void (*)(void *))b->invoke, b); }
 static void s_dispatch_once_f(uint64_t *state, void *c, void (*f)(void *)) { once(state, f, c); }
-static void s_dispatch_apply(size_t n, void *q, struct block *b) { (void)q; for (size_t i = 0; i < n; i++) PLAIN(b->invoke)(b, i); }
-static void s_dispatch_apply_f(size_t n, void *q, void *c, void (*f)(void *, size_t)) { (void)q; for (size_t i = 0; i < n; i++) PLAIN(f)(c, i); }
+/* On all cores, as macOS does it. The caller works, too. Inside of it, a second one runs on its thread alone. */
+struct apply { size_t next, count; struct block *block; void *context; void (*function)(void *, size_t); };
+static __thread int applying;
+static void *apply_some(void *p) {
+    struct apply *a = p;
+    applying++;
+    for (size_t i; (i = __atomic_fetch_add(&a->next, 1, __ATOMIC_RELAXED)) < a->count;)
+        if (a->block) PLAIN(a->block->invoke)(a->block, i); else a->function(a->context, i);
+    applying--;
+    return NULL;
+}
+static void apply(struct apply a) {
+    long threads = applying ? 1 : sysconf(_SC_NPROCESSORS_ONLN), made = 0;
+    if ((size_t)threads > a.count) threads = a.count;
+    if (threads > 64) threads = 64;
+    pthread_t list[64];
+    pthread_attr_t big;
+    pthread_attr_init(&big);
+    pthread_attr_setstacksize(&big, 1 << 23);
+    while (made + 1 < threads && !pthread_create(&list[made], &big, apply_some, &a)) made++;
+    pthread_attr_destroy(&big);
+    apply_some(&a);
+    while (made > 0) pthread_join(list[--made], NULL);
+}
+static void s_dispatch_apply(size_t n, void *q, struct block *b) { (void)q; apply((struct apply){0, n, b, NULL, NULL}); }
+static void s_dispatch_apply_f(size_t n, void *q, void *c, void (*f)(void *, size_t)) { (void)q; apply((struct apply){0, n, NULL, c, PLAIN(f)}); }
 
 static void *s_queue_create(const char *label, void *attribute) {
     (void)label; (void)attribute;
@@ -640,6 +664,7 @@ static int s_sysctlbyname(const char *name, void *to, size_t *size, void *new_, 
         v = sysconf(_SC_NPROCESSORS_ONLN);
     else if (!strcmp(name, "hw.pagesize")) v = PAGE;
     else if (!strcmp(name, "hw.memsize")) v = (uint64_t)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE);
+    else if (!strcmp(name, "kern.bootargs")) { errno = ENOENT; return -1; }
     else { fprintf(stderr, "machorun: sysctl %s isn't known\n", name); errno = ENOENT; return -1; }
     size_t n = to && size && *size < 8 ? *size : 8;
     if (to) memcpy(to, &v, n);
@@ -681,6 +706,49 @@ static uint64_t s_send(void *object, const char *selector) {
     return 0;
 }
 static int s_raw_fcntl(int fd, int command, uint64_t arg) { return v_fcntl(fd, command, &arg); }
+
+/* Asks the kernel for a signature, which the translation of a program needs. A shared cache does without. */
+static int s_sandbox_ms(const char *policy, int call, void *argument) {
+    (void)argument;
+    fprintf(stderr, "machorun: the program asks %s in the kernel (%d), which isn't there\n", policy, call);
+    errno = ENOSYS;
+    return -1;
+}
+
+/* dyld's description of one file of the shared cache, which oahd-helper mapped as it is. Worked out from the call in 26B131,
+ * from Apple's <mach-o/dyld_cache_format.h> and from the header of Apple's own translation, which has the UUID and the
+ * addresses. The list in a file names the images of all files; only those in this one count. */
+static int s_subcache_info(const uint8_t *cache, uint8_t *uuid, uint64_t *count, const uint8_t **images, uint64_t *unused,
+                           uint64_t *read_only, uint64_t *read_only_size, uint64_t *read_write, uint64_t *read_write_size) {
+    uint32_t mapping, mappings, list, listed;
+    uint64_t start, size, room = *count, found = 0;
+    if (memcmp(cache, "dyld_v1  x86_64", 15)) return 0;
+    memcpy(&mapping, cache + 0x10, 4);
+    memcpy(&mappings, cache + 0x14, 4);
+    if (mapping < 0x1c8 || mapping > PAGE || !mappings) return 0;
+    memcpy(&start, cache + mapping, 8);
+    memcpy(&size, cache + mapping + 8, 8);
+    memcpy(&list, cache + 0x1c0, 4);
+    memcpy(&listed, cache + 0x1c4, 4);
+    if (list > size || listed > (size - list) / 32) return 0;
+    memcpy(uuid, cache + 0x58, 16);
+    for (uint32_t i = 0; i < listed; i++) {
+        uint64_t address;
+        memcpy(&address, cache + list + 32ull * i, 8);
+        if (address < start || address - start >= size) continue;
+        if (found == room) { fprintf(stderr, "machorun: more than %llu images in a shared cache\n", (unsigned long long)room); return 0; }
+        images[found++] = cache + (address - start);
+    }
+    *count = found;
+    memcpy(read_only, cache + 0x1a0, 8);
+    memcpy(read_only_size, cache + 0x1a8, 8);
+    memcpy(read_write, cache + 0x1b0, 8);
+    memcpy(read_write_size, cache + 0x1b8, 8);
+    *unused = 0xbadbadbadbadbad0; /* oahd-helper stores it and never looks at it */
+    fprintf(stderr, "machorun: %llu images, room for Rosetta at %#llx (%#llx) and %#llx (%#llx)\n", (unsigned long long)found, (unsigned long long)*read_only,
+            (unsigned long long)*read_only_size, (unsigned long long)*read_write, (unsigned long long)*read_write_size);
+    return found > 0;
+}
 
 static FILE *v_stdout, *v_stderr, *v_stdin;
 static uint64_t v_guard = 0x5bd1e995a7c3f200, v_page = PAGE, v_anything[64];
@@ -748,7 +816,7 @@ static const struct { const char *name; void *value; } table[] = {
     R("_ZdlPvmSt19__type_descriptor_t", free), R("_ZdaPvmSt19__type_descriptor_t", free),
     R("_Block_object_assign", block_assign), R("_Block_object_dispose", nothing), R("dispatch_queue_create", s_queue_create), R("dispatch_sync", s_dispatch_sync), R("dispatch_release", nothing),
     R("mach_vm_allocate", s_vm_allocate), R("mach_vm_deallocate", s_vm_deallocate), R("mach_vm_remap", s_vm_remap), R("vm_allocate", s_vm_allocate), R("vm_deallocate", s_vm_deallocate),
-    R("__fcntl", s_raw_fcntl), R("__sandbox_ms", nothing),
+    R("__fcntl", s_raw_fcntl), R("__sandbox_ms", s_sandbox_ms), R("dyld_shared_subcache_get_info4Rosetta", s_subcache_info),
     R("OBJC_CLASS_$_NSData", v_anything), R("objc_alloc", s_same), R("objc_opt_class", s_same), R("objc_autoreleasePoolPush", zero), R("objc_autoreleasePoolPop", nothing), R("objc_msgSend", s_send),
     R("objc_retain", s_same), R("objc_release", nothing), R("objc_autorelease", s_same),
     R("_ZNSt3__15mutex4lockEv", mutex_lock), R("_ZNSt3__15mutex6unlockEv", mutex_unlock), R("_ZNSt3__15mutex8try_lockEv", mutex_trylock), R("_ZNSt3__15mutexD1Ev", nothing),

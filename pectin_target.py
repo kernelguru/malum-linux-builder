@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 import zipfile
 import zlib
 from pathlib import Path
@@ -245,46 +246,62 @@ def qemu() -> str | None:
     return shutil.which("qemu-aarch64") or shutil.which("qemu-aarch64-static")
 
 
-def translate(key: str) -> bool:
-    """Apple's translator, a macOS program for ARM, run in QEMU by machorun. False if it doesn't get along with that."""
-    box, target, log = home() / "translator", b.DATA / "translations", home() / "translate.log"
-    log.write_text("")
-    shutil.rmtree(box, ignore_errors=True)
-    box.mkdir()
-    b.tool("get", f"{b.source(b.OS)}:system:/usr/libexec/rosetta/oahd-helper", box / "oahd-helper")
-    shutil.copy(output() / AOT, box / "libRosettaAot.dylib")
-    run = [qemu(), "-cpu", "max", MACHORUN, "--lib", f"/{AOT}={box / 'libRosettaAot.dylib'}"]
-    found = subprocess.run([*run, "--imports", box / "oahd-helper"], text=True, errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+def translator(library: Path, box: Path, log: Path):
+    """Apple's helper with this libRosettaAot.dylib, run in QEMU by machorun: a function that translates one file of the
+    shared cache. None if functions of macOS are missing."""
+    helper = box / "oahd-helper"
+    b.tool("get", f"{b.source(b.OS)}:system:/usr/libexec/rosetta/oahd-helper", helper)
+    run = [qemu(), "-cpu", "max", MACHORUN, "--lib", f"/{AOT}={library}"]
+    found = subprocess.run([*run, "--imports", helper], text=True, errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     log.write_text(found.stdout)
     if found.returncode:
         wanted = [line for line in found.stdout.splitlines() if line.startswith(("MISSING", "machorun:"))]
         print("\n".join(wanted or found.stdout.splitlines()[-20:]), flush=True)
-        b.say("Dem Mini-Lader fehlt etwas für Apples Übersetzer, siehe oben und data/pectin/translate.log")
-        return False
+        b.say(f"Dem Mini-Lader fehlt etwas für Apples Übersetzer, siehe oben und data/pectin/{log.name}")
+        return None
 
-    b.tool("get", f"{b.source(ROSETTA_IMAGE)}:first:/{DYLD}", box / "dyld")
-    libraries = sorted(p for p in (box / "dyld").glob("dyld_shared_cache_x86_64*") if p.suffix not in (".atlas", ".map"))
-    if not libraries:
-        raise b.Failed("Apples Intel-Bibliotheken fehlen")
-    made = box / "translations"
-    made.mkdir()
-    b.say(f"Übersetze {len(libraries)} Intel-Bibliotheken in QEMU. Das kann Stunden dauern, Protokoll: data/pectin/translate.log")
-    for i, library in enumerate(libraries):
-        result = made / f"aot_shared_cache.{i}"
-        with library.open("rb") as source, result.open("xb+") as out, log.open("a") as text:
-            text.write(f"--- {library.name}\n")
+    def work(cache: Path, result: Path) -> bool:
+        begun = time.monotonic()
+        with cache.open("rb") as source, result.open("xb+") as out, log.open("a") as text:
+            text.write(f"--- {cache.name}\n")
             text.flush()
             files = source.fileno(), out.fileno()
-            code = subprocess.run([*run, box / "oahd-helper", *map(str, files)], pass_fds=files, stdout=text, stderr=text).returncode
+            code = subprocess.run([*run, helper, *map(str, files)], pass_fds=files, stdout=text, stderr=text).returncode
             out.seek(0)
             good = code == 0 and out.read(8) == b"AotCache"
         if not good:
             print("\n".join(log.read_text(errors="replace").splitlines()[-20:]), flush=True)
-            b.say(f"Die Übersetzung von {library.name} ist gescheitert (Code {code}), siehe data/pectin/translate.log")
+            b.say(f"Die Übersetzung von {cache.name} ist gescheitert (Code {code}), siehe data/pectin/{log.name}")
             return False
-        apple = box / "dyld" / result.name
-        b.say(f"{i + 1} von {len(libraries)}: {library.name}, {result.stat().st_size / 1e6:.0f} MB"
-              + (f", bei Apple {apple.stat().st_size / 1e6:.0f} MB" if apple.is_file() else ""))
+        b.say(f"{cache.name} übersetzt: {result.stat().st_size / 1e6:.0f} MB in {(time.monotonic() - begun) / 60:.0f} Minuten")
+        return True
+
+    return work
+
+
+def translate(key: str) -> bool:
+    """Apple's translator, a macOS program for ARM, run in QEMU by machorun. False if it doesn't get along with that."""
+    box, target = home() / "translator", b.DATA / "translations"
+    shutil.rmtree(box, ignore_errors=True)
+    box.mkdir()
+    shutil.copy(output() / AOT, box / "libRosettaAot.dylib")
+    work = translator(box / "libRosettaAot.dylib", box, home() / "translate.log")
+    if not work:
+        return False
+    folder = f"{b.source(ROSETTA_IMAGE)}:first:/{DYLD}"
+    names = sorted(name for name in subprocess.check_output([b.APFS, "ls", folder], text=True).splitlines()
+                   if name.startswith("dyld_shared_cache_x86_64") and not name.endswith((".atlas", ".map")))
+    if not names:
+        raise b.Failed("Apples Intel-Bibliotheken fehlen")
+    made = box / "translations"
+    made.mkdir()
+    b.say(f"Übersetze {len(names)} Intel-Bibliotheken in QEMU. Das kann Stunden dauern, Protokoll: data/pectin/translate.log")
+    for i, name in enumerate(names):
+        b.tool("get", f"{folder}/{name}", box / name)
+        if not work(box / name, made / f"aot_shared_cache.{i}"):
+            return False
+        (box / name).unlink()
+        b.say(f"{i + 1} von {len(names)} fertig")
     (made / "translator.sha256").write_text(key + "\n")
     if target.is_dir() and not any(target.iterdir()):
         target.rmdir()
