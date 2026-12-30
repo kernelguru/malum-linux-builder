@@ -30,6 +30,7 @@ const USAGE: &str = "usage:
   apfs-tool copy   SRC[@PART]:VOLUME[:/PATH] DST[@PART]:VOLUME[:/PATH]
   apfs-tool compare SRC[@PART]:VOLUME[:/PATH] DST[@PART]:VOLUME[:/PATH]
   apfs-tool get    SRC[@PART]:VOLUME:/PATH HOSTPATH           a file or tree with owner and mode; exit code 4: no such path
+  apfs-tool cat    SRC[@PART]:VOLUME:/PATH OFFSET LENGTH     a part of a file to standard output; exit code 4: no such path
   apfs-tool put    HOSTDIR DST[@PART]:VOLUME[:/PATH]         lay a host tree over a volume: files are replaced, existing
                                                              directories kept
   apfs-tool mv     DST[@PART]:VOLUME:/PATH NEWNAME           rename within a directory
@@ -376,6 +377,29 @@ fn info(image: &str) -> Result<()> {
 
 fn host<T>(path: &Path, r: std::io::Result<T>) -> T { r.unwrap_or_else(|e| fail(format!("{}: {e}", path.display()))) }
 
+fn read_part(v: &Volume, inode: &apfuse_fs::inode::Inode, mut at: u64, end: u64, mut each: impl FnMut(&[u8])) -> Result<()> {
+    let mut data = vec![0u8; 1 << 20];
+    while at < end {
+        let want = data.len().min((end - at) as usize);
+        let n = v.read(inode, at, &mut data[..want])?;
+        if n == 0 { return Err(Error::Malformed("file ends early")); }
+        each(&data[..n]);
+        at += n as u64;
+    }
+    Ok(())
+}
+
+/// A part of a file to standard output, at most up to its end.
+fn cat(from: &Place, offset: u64, length: u64) -> Result<()> {
+    let cx = Container::open(device(&from.image, true))?;
+    let v = Volume::open(&cx, volume_oid(&cx, &from.volume)?)?;
+    let id = match find(&v, &from.path) { Err(Error::NotFound) => std::process::exit(4), r => r? };
+    let inode = v.inode_required(id)?;
+    let end = v.stat_size(&inode)?.min(offset.saturating_add(length));
+    let mut out = std::io::stdout().lock();
+    read_part(&v, &inode, offset, end, |data| host(Path::new("stdout"), std::io::Write::write_all(&mut out, data)))
+}
+
 fn get_one(v: &Volume, id: u64, to: &Path) -> Result<()> {
     use std::os::unix::{ffi::OsStrExt, fs as unix};
     use std::os::unix::fs::PermissionsExt;
@@ -392,15 +416,8 @@ fn get_one(v: &Volume, id: u64, to: &Path) -> Result<()> {
         }
         S_IFREG => {
             let size = v.stat_size(&inode)?;
-            let mut data = vec![0u8; size as usize];
-            let mut have = 0;
-            while have < data.len() {
-                let end = data.len().min(have + (1 << 20));
-                let n = v.read(&inode, have as u64, &mut data[have..end])?;
-                if n == 0 { return Err(Error::Malformed("file ends early")); }
-                have += n;
-            }
-            host(to, std::fs::write(to, data));
+            let mut out = host(to, std::fs::File::create(to));
+            read_part(v, &inode, 0, size, |data| host(to, std::io::Write::write_all(&mut out, data)))?;
         }
         _ => return Ok(()), // sockets and devices aren't needed on the host
     }
@@ -505,6 +522,10 @@ fn main() {
     let done = match (args.first().map(String::as_str), rest) {
         (Some("format"), [image, volumes @ ..]) if !volumes.is_empty() => format(image, volumes).map(|_| true),
         (Some("info"), [image]) => info(image).map(|_| true),
+        (Some("cat"), [from, offset, length]) => {
+            let number = |t: &String| t.parse().unwrap_or_else(|_| fail(format!("bad number {t}")));
+            cat(&place(from), number(offset), number(length)).map(|_| true)
+        }
         (Some("copy"), [from, to]) => copy(&place(from), &place(to)).map(|_| true),
         (Some("get"), [from, to]) => get(&place(from), Path::new(to)).map(|_| true),
         (Some("put"), [from, to]) => put(Path::new(from), &place(to)).map(|_| true),
