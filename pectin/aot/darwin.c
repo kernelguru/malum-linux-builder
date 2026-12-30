@@ -141,6 +141,9 @@ VARIADIC(s_snprintf_chk, v_snprintf_chk, "x5");
 VARIADIC(s_sprintf_chk, v_sprintf_chk, "x4");
 VARIADIC(s_asprintf, v_asprintf, "x2");
 VARIADIC(s_dprintf, v_dprintf, "x2");
+int s_vm_remap(void); /* its last three arguments are on the stack: x8 can't carry a ninth in C */
+asm(".text\n.global s_vm_remap\n.type s_vm_remap, %function\ns_vm_remap:\n mov x9, sp\n stp x29, x30, [sp, #-32]!\n mov x29, sp\n"
+    " str x9, [sp, #-16]!\n bl v_vm_remap\n mov sp, x29\n ldp x29, x30, [sp], #32\n ret\n");
 VARIADIC(s_open, v_open, "x2");
 VARIADIC(s_fcntl, v_fcntl, "x2");
 int s_chkstk(void);
@@ -181,7 +184,7 @@ int v_fcntl(int fd, int command, const uint64_t *arg) {
     }
     case 42: case 44: case 45: case 48: case 51: return 0; /* hints about storage */
     }
-    TRACE("fcntl %d isn't supported", command);
+    fprintf(stderr, "machorun: fcntl %d isn't supported\n", command);
     errno = EINVAL;
     return -1;
 }
@@ -201,22 +204,141 @@ static int s_fstat(int fd, void *to) { struct stat s; return convert(fstat(fd, &
 static int s_stat(const char *path, void *to) { struct stat s; return convert(stat(path, &s), &s, to); }
 static int s_lstat(const char *path, void *to) { struct stat s; return convert(lstat(path, &s), &s, to); }
 
-static void *s_mmap(void *address, size_t length, int prot, int flags, int fd, off_t offset) {
-    int f = flags & 0x13;                       /* shared, private, fixed */
-    if (flags & 0x1000) { f |= MAP_ANONYMOUS; fd = -1; }
-    if (flags & 0x40) f |= MAP_NORESERVE;
-    if (f & MAP_FIXED) return mmap(address, length, prot, f, fd, offset);
+/* What is mapped where. mach_vm_remap() shows the same memory at a second address, which Linux only does for files. So
+ * memory without a file comes from one in RAM, and mappings of files are remembered with a descriptor of their own. */
+struct region { uint64_t start, size, offset; int fd, flags; };
+static struct region *regions;
+static size_t region_count, region_room;
+static pthread_mutex_t region_lock = PTHREAD_MUTEX_INITIALIZER;
+static int ram = -1;
+static uint64_t ram_end;
+
+static void remember(struct region r) {
+    if (region_count == region_room) {
+        region_room = region_room ? region_room * 2 : 64;
+        regions = realloc(regions, region_room * sizeof *regions);
+        if (!regions) die("out of memory");
+    }
+    regions[region_count++] = r;
+}
+static void dropped(struct region r) { /* this piece isn't mapped any more */
+    if (r.fd == ram) {
+        for (size_t i = 0; i < region_count; i++)
+            if (regions[i].fd == ram && regions[i].offset < r.offset + r.size && r.offset < regions[i].offset + regions[i].size) return;
+        fallocate(ram, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, r.offset, r.size);
+        return;
+    }
+    for (size_t i = 0; i < region_count; i++) if (regions[i].fd == r.fd) return;
+    close(r.fd);
+}
+static void forget(uint64_t start, uint64_t size) {
+    for (size_t i = region_count; i-- > 0;) {
+        struct region r = regions[i];
+        uint64_t end = r.start + r.size, from = r.start > start ? r.start : start, to = end < start + size ? end : start + size;
+        if (from >= to) continue;
+        regions[i] = regions[--region_count];
+        if (from > r.start) remember((struct region){r.start, from - r.start, r.offset, r.fd, r.flags});
+        if (to < end) remember((struct region){to, end - to, r.offset + (to - r.start), r.fd, r.flags});
+        dropped((struct region){from, to - from, r.offset + (from - r.start), r.fd, r.flags});
+    }
+}
+/* fd -1: new memory */
+static void *map(uint64_t address, uint64_t length, int prot, int flags, int fd, uint64_t offset, int fixed) {
     length = (length + PAGE - 1) & ~(PAGE - 1); /* programs count on 16 KB pages */
-    uint8_t *room = mmap(address, length + PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (room == MAP_FAILED) return room;
-    uint8_t *start = (uint8_t *)(((uint64_t)room + PAGE - 1) & ~(PAGE - 1));
-    if (start > room) munmap(room, start - room);
-    if (room + PAGE > start) munmap(start + length, room + PAGE - start);
-    void *result = mmap(start, length, prot, f | MAP_FIXED, fd, offset);
-    TRACE("mmap %zu bytes, fd %d -> %p", length, fd, result);
+    if (!length) { errno = EINVAL; return MAP_FAILED; }
+    uint64_t start = address;
+    pthread_mutex_lock(&region_lock);
+    if (!fixed) {
+        uint64_t room = (uint64_t)mmap((void *)address, length + PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if ((void *)room == MAP_FAILED) { pthread_mutex_unlock(&region_lock); return MAP_FAILED; }
+        start = (room + PAGE - 1) & ~(PAGE - 1);
+        if (start > room) munmap((void *)room, start - room);
+        if (room + PAGE > start) munmap((void *)(start + length), room + PAGE - start);
+    }
+    int own = -1;
+    if (fd < 0) {
+        if (ram < 0 && (ram = memfd_create("memory", MFD_CLOEXEC)) < 0) die("no memory: %s", strerror(errno));
+        own = ram;
+        offset = ram_end;
+        flags = MAP_SHARED | MAP_NORESERVE;
+        if (ftruncate(ram, ram_end += length)) die("no memory: %s", strerror(errno));
+    } else {
+        own = fd == ram ? ram : dup(fd);
+        if (own < 0) die("too many files are open");
+        fcntl(own, F_SETFD, FD_CLOEXEC);
+    }
+    void *result = mmap((void *)start, length, prot, flags | MAP_FIXED, own, offset);
+    int error = errno;
+    if (result == MAP_FAILED) {
+        if (!fixed) munmap((void *)start, length);
+        if (own != ram) close(own);
+    } else {
+        forget(start, length);
+        remember((struct region){start, length, offset, own, flags});
+    }
+    pthread_mutex_unlock(&region_lock);
+    TRACE("map %llu bytes, fd %d -> %p", (unsigned long long)length, fd, result);
+    errno = error;
     return result;
 }
-static int s_munmap(void *p, size_t n) { return munmap(p, (n + PAGE - 1) & ~(PAGE - 1)); }
+static int unmap(uint64_t start, uint64_t size) {
+    size = (size + PAGE - 1) & ~(PAGE - 1);
+    pthread_mutex_lock(&region_lock);
+    int result = munmap((void *)start, size);
+    if (!result) forget(start, size);
+    pthread_mutex_unlock(&region_lock);
+    return result;
+}
+static void *s_mmap(void *address, size_t length, int prot, int flags, int fd, off_t offset) {
+    int private = (flags & 2) != 0, anonymous = (flags & 0x1000) != 0;
+    if (offset & (PAGE - 1)) { errno = EINVAL; return MAP_FAILED; }
+    return map((uint64_t)address, length, prot & 7, private ? MAP_PRIVATE : MAP_SHARED, anonymous ? -1 : fd, anonymous ? 0 : offset, (flags & 0x10) != 0);
+}
+static int s_munmap(void *p, size_t n) { return unmap((uint64_t)p, n); }
+
+/* kern_return_t: 0 success, 1 invalid address, 3 no space, 4 invalid argument */
+static int s_vm_allocate(uint32_t task, uint64_t *address, uint64_t size, int flags) {
+    (void)task;
+    int anywhere = flags & 1;
+    void *p = map(anywhere ? 0 : *address & ~(PAGE - 1), size, PROT_READ | PROT_WRITE, 0, -1, 0, !anywhere);
+    if (p == MAP_FAILED) return 3;
+    *address = (uint64_t)p;
+    return 0;
+}
+static int s_vm_deallocate(uint32_t task, uint64_t address, uint64_t size) { (void)task; return size && unmap(address, size) ? 4 : 0; }
+int v_vm_remap(uint32_t task, uint64_t *target, uint64_t size, uint64_t mask, int flags, uint32_t from_task, uint64_t source, int copy, const uint64_t *arg);
+int v_vm_remap(uint32_t task, uint64_t *target, uint64_t size, uint64_t mask, int flags, uint32_t from_task, uint64_t source, int copy, const uint64_t *arg) {
+    (void)task; (void)from_task;
+    uint64_t skip = source & (PAGE - 1), end;
+    int anywhere = flags & 1, prot = PROT_READ | PROT_WRITE;
+    source -= skip;
+    size = (size + skip + PAGE - 1) & ~(PAGE - 1);
+    if (mask > PAGE - 1 || !size) die("mach_vm_remap: mask %llx, size %llu isn't supported", (unsigned long long)mask, (unsigned long long)size);
+    end = source + size;
+    uint64_t place = (uint64_t)map(anywhere ? 0 : *target & ~(PAGE - 1), size, prot, 0, -1, 0, !anywhere);
+    if ((void *)place == MAP_FAILED) return 3;
+    for (uint64_t at = source; at < end;) {
+        struct region r = {0};
+        pthread_mutex_lock(&region_lock);
+        for (size_t i = 0; i < region_count; i++) if (regions[i].start <= at && at < regions[i].start + regions[i].size) r = regions[i];
+        pthread_mutex_unlock(&region_lock);
+        uint64_t length = r.size ? r.start + r.size - at : 0, to = place + (at - source);
+        if (length > end - at) length = end - at;
+        /* A private mapping of a file could have been written to, then only its memory tells. Reading is all the helper does. */
+        if (!r.size) die("mach_vm_remap: nothing known about %llx", (unsigned long long)at);
+        if (copy) memcpy((void *)to, (void *)at, length);
+        else if (map(to, length, r.flags & MAP_PRIVATE ? PROT_READ : prot, r.flags, r.fd, r.offset + (at - r.start), 1) == MAP_FAILED) return 3;
+        if (!copy && r.flags & MAP_PRIVATE) {
+            if (memcmp((void *)to, (void *)at, length < PAGE ? length : PAGE)) die("mach_vm_remap: a changed file mapping isn't supported");
+            prot = PROT_READ;
+        }
+        at += length;
+    }
+    *target = place + (flags & 0x100000 ? skip : 0); /* VM_FLAGS_RETURN_DATA_ADDR */
+    if (arg[0]) *(int *)arg[0] = prot;
+    if (arg[1]) *(int *)arg[1] = prot;
+    return 0;
+}
 static int s_mprotect(void *p, size_t n, int prot) { return mprotect(p, (n + PAGE - 1) & ~(PAGE - 1), prot & 7); }
 static int s_madvise(void *p, size_t n, int a) { (void)p; (void)n; (void)a; return 0; }
 static int s_msync(void *p, size_t n, int f) { return msync(p, n, f & 1 ? MS_ASYNC : MS_SYNC); }
@@ -247,6 +369,152 @@ static void pattern8(void *a, const void *b, size_t n) { pattern(a, b, n, 8); }
 static void pattern16(void *a, const void *b, size_t n) { pattern(a, b, n, 16); }
 static int s_memset_s(void *a, size_t m, int c, size_t n) { memset(a, c, n < m ? n : m); return n > m; }
 static int s_strerror_r(int e, char *to, size_t n) { s_strlcpy(to, strerror(e), n); return 0; }
+
+/* --- digests ------------------------------------------------------------------------------------------------------- */
+
+/* Apple's <corecrypto/ccdigest.h>: a context is the number of bits, the state, one block and the bytes in it. */
+struct digest {
+    size_t output, state, block, oid_size;
+    const uint8_t *oid;
+    const void *initial;
+    void (*compress)(uint32_t *state, size_t blocks, const uint8_t *data);
+    void (*final)(const struct digest *d, uint8_t *context, uint8_t *to);
+    uint64_t kind;
+    void *pair;
+};
+static uint32_t big(const uint8_t *p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+static uint32_t left(uint32_t v, int n) { return v << n | v >> (32 - n); }
+static void sha1_compress(uint32_t *h, size_t blocks, const uint8_t *data) {
+    for (; blocks--; data += 64) {
+        uint32_t w[80], a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+        for (int i = 0; i < 80; i++) {
+            w[i] = i < 16 ? big(data + 4 * i) : left(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+            uint32_t f = i < 20 ? ((b & c) | (~b & d)) + 0x5a827999 : i < 40 ? (b ^ c ^ d) + 0x6ed9eba1
+                       : i < 60 ? ((b & c) | (b & d) | (c & d)) + 0x8f1bbcdc : (b ^ c ^ d) + 0xca62c1d6;
+            uint32_t t = left(a, 5) + f + e + w[i];
+            e = d; d = c; c = left(b, 30); b = a; a = t;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+    }
+}
+static const uint32_t k256[64] = {
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+};
+static void sha256_compress(uint32_t *h, size_t blocks, const uint8_t *data) {
+    for (; blocks--; data += 64) {
+        uint32_t w[64], v[8];
+        memcpy(v, h, 32);
+        for (int i = 0; i < 64; i++) {
+            if (i < 16) w[i] = big(data + 4 * i);
+            else {
+                uint32_t x = w[i - 15], y = w[i - 2];
+                w[i] = w[i - 16] + w[i - 7] + (left(x, 25) ^ left(x, 14) ^ x >> 3) + (left(y, 15) ^ left(y, 13) ^ y >> 10);
+            }
+            uint32_t e = v[4], a = v[0];
+            uint32_t t = v[7] + (left(e, 26) ^ left(e, 21) ^ left(e, 7)) + ((e & v[5]) ^ (~e & v[6])) + k256[i] + w[i];
+            uint32_t u = (left(a, 30) ^ left(a, 19) ^ left(a, 10)) + ((a & v[1]) ^ (a & v[2]) ^ (v[1] & v[2]));
+            memmove(v + 1, v, 28);
+            v[4] += t;
+            v[0] = t + u;
+        }
+        for (int i = 0; i < 8; i++) h[i] += v[i];
+    }
+}
+static void digest_init(const struct digest *d, uint8_t *c) {
+    memset(c, 0, 8 + d->state + d->block + 4);
+    memcpy(c + 8, d->initial, d->state);
+}
+static void digest_update(const struct digest *d, uint8_t *c, size_t n, const uint8_t *data) {
+    uint32_t used;
+    uint64_t bits;
+    memcpy(&used, c + 8 + d->state + d->block, 4);
+    memcpy(&bits, c, 8);
+    bits += (uint64_t)n * 8; /* all of them here, final() adds nothing */
+    memcpy(c, &bits, 8);
+    uint8_t *box = c + 8 + d->state;
+    if (used) {
+        size_t part = d->block - used < n ? d->block - used : n;
+        memcpy(box + used, data, part);
+        used += part; data += part; n -= part;
+        if (used == d->block) { d->compress((uint32_t *)(c + 8), 1, box); used = 0; }
+    }
+    if (n >= d->block) { d->compress((uint32_t *)(c + 8), n / d->block, data); data += n / d->block * d->block; n %= d->block; }
+    if (n) { memcpy(box, data, n); used = n; }
+    memcpy(box + d->block, &used, 4);
+}
+static void digest_final(const struct digest *d, uint8_t *c, uint8_t *to) {
+    uint64_t bits;
+    uint32_t used, state[8];
+    memcpy(&bits, c, 8);
+    memcpy(&used, c + 8 + d->state + d->block, 4);
+    uint8_t tail[128] = {0};
+    memcpy(tail, c + 8 + d->state, used);
+    tail[used] = 0x80;
+    size_t length = used < 56 ? 64 : 128;
+    for (int i = 0; i < 8; i++) tail[length - 1 - i] = bits >> 8 * i;
+    memcpy(state, c + 8, d->state);
+    d->compress(state, length / 64, tail);
+    for (size_t i = 0; i < d->output; i++) to[i] = state[i / 4] >> (24 - 8 * (i % 4));
+}
+static const uint32_t start1[5] = {0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0};
+static const uint32_t start256[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+static const struct digest d_sha1 = {20, 20, 64, 7, (const uint8_t *)"\x06\x05\x2b\x0e\x03\x02\x1a", start1, sha1_compress, digest_final, 0, NULL};
+static const struct digest d_sha256 = {32, 32, 64, 11, (const uint8_t *)"\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01", start256, sha256_compress, digest_final, 0, NULL};
+static const struct digest *s_sha1(void) { return &d_sha1; }
+static const struct digest *s_sha256(void) { return &d_sha256; }
+static uint8_t *s_cc_sha256(const void *data, uint32_t n, uint8_t *to) {
+    uint8_t c[8 + 32 + 64 + 4];
+    digest_init(&d_sha256, c);
+    digest_update(&d_sha256, c, n, data);
+    digest_final(&d_sha256, c, to);
+    return to;
+}
+
+/* --- libc++'s std::string ---------------------------------------------------------------------------------------------- */
+
+/* On ARM Macs: data, size, capacity with the top bit set, or up to 22 characters in place with the size in the last byte. */
+union string { struct { char *data; uint64_t size, room; } l; struct { char data[23]; uint8_t size; } s; };
+static void string_grow(union string *s, size_t old_room, size_t more, size_t size, size_t before, size_t gone, size_t added) {
+    size_t want = old_room + more, room = want > 2 * old_room ? want : 2 * old_room;
+    room = room < 23 ? 24 : (room | 15) + 1;
+    int is_long = s->s.size >> 7;
+    char *old = is_long ? s->l.data : s->s.data, *data = malloc(room);
+    if (!data) die("out of memory");
+    memcpy(data, old, before);
+    memcpy(data + before + added, old + before + gone, size - gone - before);
+    if (is_long) free(old);
+    s->l.data = data;
+    s->l.size = before + added + (size - gone - before);
+    s->l.room = room | 1ull << 63;
+}
+static union string *string_append(union string *s, const char *from, size_t n) {
+    int is_long = s->s.size >> 7;
+    size_t size = is_long ? s->l.size : s->s.size, room = is_long ? (s->l.room & ~(1ull << 63)) - 1 : 22;
+    if (n > room - size) {
+        char *mine = malloc(n); /* from may be a part of the string itself */
+        if (!mine) die("out of memory");
+        memcpy(mine, from, n);
+        string_grow(s, room, size + n - room, size, size, 0, n);
+        memcpy(s->l.data + size, mine, n);
+        s->l.data[size + n] = 0;
+        free(mine);
+        return s;
+    }
+    char *data = is_long ? s->l.data : s->s.data;
+    memmove(data + size, from, n);
+    data[size + n] = 0;
+    if (is_long) s->l.size = size + n; else s->s.size = size + n;
+    return s;
+}
+
+static void string_push(union string *s, char c) { string_append(s, &c, 1); }
 
 /* --- locks and threads --------------------------------------------------------------------------------------------- */
 
@@ -324,6 +592,15 @@ static void s_dispatch_once_f(uint64_t *state, void *c, void (*f)(void *)) { onc
 static void s_dispatch_apply(size_t n, void *q, struct block *b) { (void)q; for (size_t i = 0; i < n; i++) PLAIN(b->invoke)(b, i); }
 static void s_dispatch_apply_f(size_t n, void *q, void *c, void (*f)(void *, size_t)) { (void)q; for (size_t i = 0; i < n; i++) PLAIN(f)(c, i); }
 
+static void *s_queue_create(const char *label, void *attribute) {
+    (void)label; (void)attribute;
+    struct mutex *m = calloc(1, 64);
+    if (m) m->signature = 0x32AAABA2;
+    return m;
+}
+static void s_dispatch_sync(struct mutex *queue, struct block *b) { mutex_lock(queue); PLAIN(b->invoke)(b); mutex_unlock(queue); }
+static void block_assign(void *to, const void *object, int flags) { (void)flags; memcpy(to, &object, 8); } /* blocks never leave the stack */
+
 struct start { void *(*function)(void *); void *argument; };
 static void *run_thread(void *p) { struct start s = *(struct start *)p; free(p); return s.function(s.argument); }
 static int s_pthread_create(pthread_t *t, const uint64_t *attribute, void *(*function)(void *), void *argument) {
@@ -389,12 +666,21 @@ static void *s_bsearch(const void *k, const void *b, size_t n, size_t s, int (*f
 static uint64_t zero(void) { return 0; }
 static void log_message(void *image, void *log, uint8_t type, const char *format) { (void)image; (void)log; TRACE("log (%d): %s", type, format); }
 static void *s_new(size_t n) { void *p = malloc(n ? n : 1); if (!p) die("out of memory"); return p; }
+static void *s_new_typed(size_t n, uint64_t type) { (void)type; return s_new(n); }
 static void *s_new_aligned(size_t n, size_t a) { void *p = type_aligned(a, n ? n : 1, 0); if (!p) die("out of memory"); return p; }
 static void s_throw(void) { die("the program threw a C++ exception"); }
 static void s_virtual(void) { die("the program called a pure virtual function"); }
 static int guard_acquire(uint8_t *g) { if (__atomic_load_n(g, __ATOMIC_ACQUIRE)) return 0; mutex_lock(&once_lock); if (*g) { mutex_unlock(&once_lock); return 0; } return 1; }
 static void guard_release(uint8_t *g) { __atomic_store_n(g, 1, __ATOMIC_RELEASE); mutex_unlock(&once_lock); }
 static void guard_abort(uint8_t *g) { (void)g; mutex_unlock(&once_lock); }
+
+/* Objective-C is only there for XprotectFramework, which there is none of here: its class is nil, and so is what comes of it. */
+static void *s_same(void *object) { return object; }
+static uint64_t s_send(void *object, const char *selector) {
+    if (object) die("the program sends %s to an object, which isn't supported", selector ? selector : "a message");
+    return 0;
+}
+static int s_raw_fcntl(int fd, int command, uint64_t arg) { return v_fcntl(fd, command, &arg); }
 
 static FILE *v_stdout, *v_stderr, *v_stdin;
 static uint64_t v_guard = 0x5bd1e995a7c3f200, v_page = PAGE, v_anything[64];
@@ -454,6 +740,17 @@ static const struct { const char *name; void *value; } table[] = {
     R("_ZSt7nothrow", v_anything), R("_ZSt9terminatev", s_throw), R("__cxa_throw", s_throw), R("__cxa_rethrow", s_throw), R("__cxa_allocate_exception", malloc), R("__cxa_begin_catch", s_throw), R("__cxa_end_catch", s_throw), R("_Unwind_Resume", s_throw),
     R("__cxa_free_exception", free), R("__cxa_bad_cast", s_throw), R("__cxa_pure_virtual", s_virtual), R("__gxx_personality_v0", s_throw), R("__cxa_guard_acquire", guard_acquire), R("__cxa_guard_release", guard_release), R("__cxa_guard_abort", guard_abort),
     R("_ZTVN10__cxxabiv117__class_type_infoE", v_anything), R("_ZTVN10__cxxabiv120__si_class_type_infoE", v_anything), R("_ZTVN10__cxxabiv121__vmi_class_type_infoE", v_anything),
+    R("ccsha1_di", s_sha1), R("ccsha256_di", s_sha256), R("ccdigest_init", digest_init), R("ccdigest_update", digest_update), R("CC_SHA256", s_cc_sha256),
+    R("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKcm", string_append),
+    R("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9push_backEc", string_push),
+    R("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9__grow_byEmmmmmm", string_grow),
+    R("_ZnwmSt19__type_descriptor_t", s_new_typed), R("_ZnamSt19__type_descriptor_t", s_new_typed), R("_ZdlPvSt19__type_descriptor_t", free), R("_ZdaPvSt19__type_descriptor_t", free),
+    R("_ZdlPvmSt19__type_descriptor_t", free), R("_ZdaPvmSt19__type_descriptor_t", free),
+    R("_Block_object_assign", block_assign), R("_Block_object_dispose", nothing), R("dispatch_queue_create", s_queue_create), R("dispatch_sync", s_dispatch_sync), R("dispatch_release", nothing),
+    R("mach_vm_allocate", s_vm_allocate), R("mach_vm_deallocate", s_vm_deallocate), R("mach_vm_remap", s_vm_remap), R("vm_allocate", s_vm_allocate), R("vm_deallocate", s_vm_deallocate),
+    R("__fcntl", s_raw_fcntl), R("__sandbox_ms", nothing),
+    R("OBJC_CLASS_$_NSData", v_anything), R("objc_alloc", s_same), R("objc_opt_class", s_same), R("objc_autoreleasePoolPush", zero), R("objc_autoreleasePoolPop", nothing), R("objc_msgSend", s_send),
+    R("objc_retain", s_same), R("objc_release", nothing), R("objc_autorelease", s_same),
     R("_ZNSt3__15mutex4lockEv", mutex_lock), R("_ZNSt3__15mutex6unlockEv", mutex_unlock), R("_ZNSt3__15mutex8try_lockEv", mutex_trylock), R("_ZNSt3__15mutexD1Ev", nothing),
     R("_ZNSt3__122__libcpp_verbose_abortEPKcz", s_throw), R("dyld_stub_binder", s_throw),
 };
