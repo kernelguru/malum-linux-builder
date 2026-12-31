@@ -45,7 +45,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=llvm /opt/llvm /opt/llvm
 COPY --from=llvm /usr/local/bin/rcodesign /usr/local/bin/
-ARG PECTIN_COMMIT=f2a81c1c2155b6d518d06073fb5ff000316802bc
+ARG PECTIN_COMMIT=ef493f56145f458151cb3a4cf6eac255f297df91
 COPY pectin/ /app/pectin/
 RUN git init -q /opt/pectin && cd /opt/pectin \
  && git fetch -q --depth 1 https://github.com/Cosmo/pectin "$PECTIN_COMMIT" && git checkout -q FETCH_HEAD \
